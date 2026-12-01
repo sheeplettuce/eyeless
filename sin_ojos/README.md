@@ -6,13 +6,24 @@ monstruo que **no puede verte, solo oírte**; encuentra la salida sin que te enc
 ## Instalar y jugar
 
 ```bash
-pip install -r requirements.txt     # pygame y numpy
+pip install -r requirements.txt     # pygame, numpy y moderngl
 python main.py                      # menú de dificultad y sandbox
 python main.py --dificultad medio   # facil | medio | dificil
 python main.py --semilla 42         # mismo laberinto siempre
 python main.py --dev                # arranca con el modo dev activado (también --debug)
 python main.py --silencio           # sin audio
+python main.py --software   # forzar el raycaster de CPU
 ```
+
+### Renderizado GPU
+
+Por defecto se intenta OpenGL 3.3 con `moderngl`. El 3D se renderiza a resolución 16:9 adaptativa
+y la interfaz continúa usando Pygame. Si OpenGL no está disponible o el shader no compila, el juego
+usa automáticamente el raycaster de CPU.
+
+- `python main.py --software`
+- `SIN_OJOS_SOFTWARE=1 python main.py`
+- F11 recrea la ventana y el contexto GPU.
 
 El menú usa Engravers MT si está instalada o disponible como `game/assets/EngraversMT.ttf`;
 si no, usa Bookman Old Style. Elige una dificultad con 1–3 o abre el sandbox con 4; también puedes
@@ -65,7 +76,7 @@ por pasillos (alcance 22 pasos) y espacialización estéreo aproximada. Los paso
 reproduce periódicamente frases aleatorias del banco, incluido `GRUNIDO`, tanto en patrulla como al
 perseguir. Cada objeto recogido reproduce `LOOT.mp3`. Las tres variantes de «¡Hey!» también usan ese banco; pygame reproduce las versiones
 WAV que acompañan a los originales M4A. La vista lleva un marco de cámara, líneas de barrido y un
-indicador REC dibujados por Pygame, sin conexión ni dependencias de shaders. «Próxima dos move» solo suena cuando el monstruo está a diez
+indicador REC dibujados por Pygame. El 3D usa shaders GPU con fallback automático a Pygame. «Próxima dos move» solo suena cuando el monstruo está a diez
 pasos de pasillo o menos; al acertarle un disparo, «Sobbing» suena en bucle y en exclusiva hasta que el
 monstruo se recupera. «Scream» únicamente suena al perder en el jumpscare. No se necesita instalar un
 TTS ni tener internet para jugar.

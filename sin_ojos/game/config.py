@@ -45,6 +45,13 @@ FOG_RANGE = 9.0                    # distancia (pasillo) a la que empieza a apar
 FOG_LIGHT_LOSS = 0.55              # cuánto se acorta la linterna con la niebla al máximo
 FOG_RISE = 2.2                     # qué tan rápido entra/sale la niebla (1/s)
 
+# Renderizado GPU
+GPU_INTERNAL_W = 1280
+GPU_INTERNAL_H = 720
+GPU_MIN_W = 960
+GPU_MIN_H = 540
+GPU_ADAPTIVE_STEPS = (1.0, 0.85, 0.70)
+
 
 @dataclass(frozen=True)
 class Difficulty:

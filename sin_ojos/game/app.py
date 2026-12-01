@@ -28,13 +28,21 @@ MENU_FONT_NAME = (str(MENU_FONT_FILE) if MENU_FONT_FILE.is_file()
 class App:
     def __init__(self, args):
         pygame.init()
+        self.args = args
+        self.gpu = None
+        self.gpu_ctx = None
+        self.gpu_ui = None
+        self.gpu_mode = False
+        self._gpu_fallback_warned = False
         self.dev = getattr(args, "debug", False)     # modo dev (casilla / F1)
         self.fullscreen = True
         self._display_fullscreen = None
         self._scaled_display = False
         self.display = None
-        self._sync_window()
-        self.screen = pygame.Surface((SCREEN_W, SCREEN_H)).convert()
+        self._initialize_graphics()
+        self.screen = (pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+                       if self.gpu_mode
+                       else pygame.Surface((SCREEN_W, SCREEN_H)).convert())
         pygame.event.set_grab(False)
         pygame.mouse.set_visible(True)
         pygame.display.set_caption("EYELESS")
@@ -108,6 +116,21 @@ class App:
         try:
             self.world = self._generation_future.result()
             self.renderer = Renderer(self.world.maze)
+            if self.gpu_mode and self.gpu_ctx is not None:
+                try:
+                    from .gpu.renderer import GPURenderer
+                    self.gpu = GPURenderer(
+                        self.gpu_ctx, self.world.maze, self.renderer,
+                        self.display.get_size())
+                except Exception as error:
+                    warnings.warn(
+                        f"Renderer GPU no disponible; usando software: {error}",
+                        RuntimeWarning, stacklevel=2)
+                    self.gpu_mode = False
+                    self.gpu = None
+                    self.gpu_ctx = None
+                    self._display_fullscreen = None
+                    self._sync_window()
             self._inventory_icons = {
                 "pebble": pygame.transform.scale(self.renderer.pebble_sprite, (27, 27)),
                 "weapon": pygame.transform.scale(self.renderer.weapon_sprite, (32, 22)),
@@ -146,7 +169,94 @@ class App:
         self.scene = MENU
         self._sync_window()
 
+    def _initialize_graphics(self):
+        from .gpu.context import software_requested, try_create_context
+
+        if software_requested(self.args):
+            self.gpu_mode = False
+            self._sync_window()
+            return
+        try:
+            pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+            pygame.display.gl_set_attribute(
+                pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+            flags = pygame.OPENGL | pygame.DOUBLEBUF
+            size = self._gpu_window_size()
+            if self.fullscreen:
+                flags |= pygame.FULLSCREEN
+            try:
+                pygame.display.set_mode(size, flags, vsync=1)
+            except TypeError:
+                pygame.display.set_mode(size, flags)
+            self.gpu_ctx = try_create_context()
+            self.gpu_mode = True
+            self.display = pygame.display.get_surface()
+            self._display_fullscreen = self.fullscreen
+            self._scaled_display = False
+            from .gpu.ui import GPUUI
+            self.gpu_ui = GPUUI(self.gpu_ctx, self.display.get_size())
+        except Exception as error:
+            warnings.warn(f"OpenGL GPU unavailable; usando renderizador software: {error}",
+                          RuntimeWarning, stacklevel=2)
+            self.gpu_mode = False
+            self.gpu_ctx = None
+            self._sync_window()
+
+    def _recreate_gpu(self):
+        if not self.gpu_mode and getattr(self, "gpu_ctx", None) is None:
+            return False
+        try:
+            from .gpu.context import try_create_context
+            pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
+            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+            pygame.display.gl_set_attribute(
+                pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+            flags = pygame.OPENGL | pygame.DOUBLEBUF
+            size = self._gpu_window_size()
+            if self.fullscreen:
+                flags |= pygame.FULLSCREEN
+            try:
+                pygame.display.set_mode(size, flags, vsync=1)
+            except TypeError:
+                pygame.display.set_mode(size, flags)
+            self.display = pygame.display.get_surface()
+            self.gpu_ctx = try_create_context()
+            from .gpu.ui import GPUUI
+            self.gpu_ui = GPUUI(self.gpu_ctx, self.display.get_size())
+            if self.gpu is not None:
+                self.gpu.ctx = self.gpu_ctx
+                self.gpu.recreate_resources()
+                self.gpu.resize(self.display.get_size())
+            self._display_fullscreen = self.fullscreen
+            self._scaled_display = False
+            return True
+        except Exception as error:
+            if not self._gpu_fallback_warned:
+                warnings.warn(f"OpenGL GPU no disponible tras recrear: {error}",
+                              RuntimeWarning, stacklevel=2)
+                self._gpu_fallback_warned = True
+            self.gpu_mode = False
+            self.gpu = None
+            self.gpu_ctx = None
+            self.gpu_ui = None
+            self._display_fullscreen = None
+            self._sync_window()
+            return False
+
+    def _gpu_window_size(self):
+        if self.fullscreen:
+            info = pygame.display.Info()
+            if info.current_w > 0 and info.current_h > 0:
+                return info.current_w, info.current_h
+        return SCREEN_W, SCREEN_H
+
     def _sync_window(self):
+        if getattr(self, "gpu_mode", False):
+            self.gpu_mode = True
+            return
         if self._display_fullscreen == self.fullscreen:
             return
         if self.fullscreen:
@@ -180,7 +290,10 @@ class App:
 
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
-        self._sync_window()
+        if getattr(self, "gpu_mode", False):
+            self._recreate_gpu()
+        else:
+            self._sync_window()
         self.grab(self.scene == PLAY)
 
     def toggle_dev(self):
@@ -564,6 +677,33 @@ class App:
 
     def draw_play(self):
         self._sync_window()
+        if self.gpu_mode and self.gpu is not None:
+            self.gpu.render_world(self.world, self.selected_slot, self.look_pitch)
+            self.screen.fill((0, 0, 0, 0))
+            overlay = pygame.Surface((RENDER_W, RENDER_H), pygame.SRCALPHA)
+            self.renderer._draw_hand(
+                overlay, self.world, self.world.time, self.selected_slot)
+            overlay.blit(self.renderer.camera_overlay, (0, 0))
+            pygame.transform.smoothscale(
+                overlay, (SCREEN_W, SCREEN_H), self.screen)
+            if self.scene != END:
+                if self.show_map and (self.world.sandbox or self.world.diff.minimap != "off"):
+                    self.draw_minimap()
+                self.draw_hud()
+            if self.scene == PAUSE:
+                veil = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+                veil.fill((0, 0, 0, 150))
+                self.screen.blit(veil, (0, 0))
+                self.text("Pausa", self.f_big, (230, 230, 235),
+                          (SCREEN_W // 2, 200), True)
+                self.text("Esc: seguir    M: menú", self.f, (170, 170, 180),
+                          (SCREEN_W // 2, 280), True)
+            if self.scene == END:
+                self.draw_end()
+            if self.dev:
+                self.devview.draw(self.screen, self.world, self.f, self.f_dev)
+            self.gpu.present_ui(self.screen)
+            return
         self.renderer.render(self.view, self.world, self.selected_slot, self.look_pitch)
         game_area = self.screen.subsurface((0, 0, SCREEN_W, SCREEN_H))
         pygame.transform.smoothscale(self.view, (SCREEN_W, SCREEN_H), game_area)
@@ -613,7 +753,11 @@ class App:
                 self.draw_play()
             if self.scene == MENU:
                 self.draw_dev_checkbox()
-            if self._scaled_display:
+            if self.gpu_mode and self.gpu is not None:
+                self.gpu.present_ui(self.screen)
+            elif self.gpu_mode and self.gpu_ui is not None:
+                self.gpu_ui.present(self.screen, clear=True)
+            elif self._scaled_display:
                 self.display.blit(self.screen, (0, 0))
             else:
                 pygame.transform.smoothscale(

@@ -16,6 +16,8 @@ def main():
     ap.add_argument("--semilla", type=int)
     ap.add_argument("--debug", "--dev", dest="debug", action="store_true")
     ap.add_argument("--silencio", action="store_true")
+    ap.add_argument("--software", action="store_true",
+                    help="usar el renderizador de CPU")
     args = ap.parse_args()
     from game.app import App
     App(args).run()
