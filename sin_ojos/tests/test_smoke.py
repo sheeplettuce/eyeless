@@ -5,18 +5,25 @@ import random
 import sys
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from game.config import (DIFFICULTIES, PROXIMA_DOS_MOVE_RANGE, SCREEN_W,
-                         STEP_HEAR_RANGE)
-from game.maze import generate
+from game.config import (DIFFICULTIES, PROXIMA_DOS_MOVE_RANGE, SCREEN_H, SCREEN_W,
+                         AMMO_PICKUP_AMOUNT, STARTING_BATTERY_RESERVE,
+                         STARTING_RESERVE_AMMO, STEP_HEAR_RANGE)
+from game.maze import generate, sandbox_arena
 from game.monster import INVESTIGATE, SEARCH
 from game.pathfinding import bfs, dfs, astar
 from game.world import World, PLAYING
+
+
+def _finish_startup(app):
+    if app._generation_future is not None:
+        app._generation_future.result(timeout=60)
+        app._finish_generation()
 
 
 class Tests(unittest.TestCase):
@@ -26,6 +33,33 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(m.doors), 5)
         self.assertEqual(len(m.rooms), 5)
         self.assertGreater(len({len(room) for room in m.rooms}), 1)
+
+    def test_sandbox_arena_is_open_except_for_border(self):
+        maze = sandbox_arena()
+        self.assertFalse(maze.doors)
+        self.assertFalse(maze.room_tiles)
+        for y, row in enumerate(maze.grid):
+            for x, cell in enumerate(row):
+                edge = x in (0, maze.w - 1) or y in (0, maze.h - 1)
+                self.assertEqual(cell, int(edge))
+
+    def test_biomas_y_ventanas_del_perimetro(self):
+        maze = generate(10, 0.3, random.Random(19))
+        self.assertEqual(set(maze.wall_biomes.values()), {0, 1, 2})
+        self.assertEqual(len(maze.window_tiles), 4)
+        for x, y in maze.window_tiles:
+            self.assertTrue(x in (0, maze.w - 1) or y in (0, maze.h - 1))
+            self.assertEqual(maze.grid[y][x], 1)
+            self.assertIn(maze.wall_biomes[(x, y)], (0, 1, 2))
+            if x == 0:
+                inside = (x + 1, y)
+            elif x == maze.w - 1:
+                inside = (x - 1, y)
+            elif y == 0:
+                inside = (x, y + 1)
+            else:
+                inside = (x, y - 1)
+            self.assertEqual(maze.grid[inside[1]][inside[0]], 0)
 
     def test_puertas_abren_salones_y_evitan_atrapar_al_jugador(self):
         world = World(DIFFICULTIES[1], seed=31)
@@ -41,6 +75,8 @@ class Tests(unittest.TestCase):
 
         face(entrance, door)
         self.assertTrue(world.interact_door())
+        self.assertIn(("open_door", 1.0, 0.0), world.events)
+        world.events.clear()
         room_tile = next(tile for tile in world.maze.room_tiles
                          if abs(tile[0] - door[0]) + abs(tile[1] - door[1]) == 1)
         self.assertIn(room_tile, world.maze.floor)
@@ -63,9 +99,12 @@ class Tests(unittest.TestCase):
         world.angle = math.atan2(corridor[1] - door[1], corridor[0] - door[0])
         self.assertFalse(world.interact_door())
         self.assertTrue(world.maze.doors[door])
+        self.assertFalse(any(event[0] in ("open_door", "close_door")
+                             for event in world.events))
 
         face(entrance, door)
         self.assertTrue(world.interact_door())
+        self.assertIn(("close_door", 1.0, 0.0), world.events)
         self.assertNotIn(room_tile, world.maze.floor)
 
     def test_paths_valid_and_optimal(self):
@@ -88,6 +127,107 @@ class Tests(unittest.TestCase):
                 w.update(0.05)
                 if w.state != PLAYING:
                     break
+
+    def test_sandbox_is_safe_and_only_chases_after_click(self):
+        w = World(DIFFICULTIES[1], seed=9, sandbox=True)
+        self.assertFalse(w.lantern_on)
+        self.assertTrue(all(not cell for row in w.maze.grid[1:-1] for cell in row[1:-1]))
+        self.assertEqual((len(w.stone_pickups), len(w.weapon_pickups),
+                          len(w.battery_pickups)), (6, 2, 6))
+        monster_start = w.monster.pos
+        w.emit_noise(w.player_tile, len(w.maze.floor), "disparo")
+        self.assertFalse(w._sandbox_hunt)
+        self.assertFalse(w.noise_log[-1].heard)
+        w.update(0.1)
+        self.assertEqual(w.monster.pos, monster_start)
+
+        self.assertTrue(w.shoot_weapon())
+        self.assertEqual(w.ammo, 2)
+        self.assertGreater(w.monster.incapacitated_until, w.time)
+        self.assertEqual(w.state, PLAYING)
+
+        w.monster.cur = w.monster.nxt = w.player_tile
+        w.update(0.05)
+        self.assertEqual(w.state, PLAYING)
+        w.monster.cur = w.monster.nxt = (w.maze.w // 2, w.start[1])
+        w.monster.idle = math.inf
+        w.monster.incapacitated_until = 0.0
+        w._monster_incapacitation_active = False
+
+        self.assertTrue(w.toggle_sandbox_hunt())
+        self.assertTrue(w.monster.track_player)
+        self.assertTrue(math.isinf(w.monster.focus_until))
+        self.assertGreater(w.monster.current_speed(), 0.0)
+        self.assertTrue(w.toggle_sandbox_hunt())
+        self.assertFalse(w.monster.track_player)
+        self.assertEqual(w.monster.current_speed(), 0.0)
+
+    def test_menu_starts_sandbox_and_right_click_toggles_chase(self):
+        import pygame
+        from game.app import App, MENU, PLAY
+        pygame.init()
+        menu = App.__new__(App)
+        menu.scene = MENU
+        menu.sel = 0
+        menu.start_game = Mock()
+        menu.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_4))
+        self.assertEqual(menu.sel, 3)
+        menu.start_game.assert_called_once_with()
+
+        app = App.__new__(App)
+        app.sel = 3
+        app.seed_arg = None
+        app._generation_executor = Mock()
+        app._sync_window = Mock()
+        app.grab = Mock()
+        app.audio = Mock()
+        app.start_game()
+        args, kwargs = app._generation_executor.submit.call_args
+        self.assertIs(args[0], World)
+        self.assertTrue(kwargs["sandbox"])
+
+        app.scene = PLAY
+        app.world = World(DIFFICULTIES[1], seed=11, sandbox=True)
+        app.handle(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=3, pos=(0, 0)))
+        self.assertTrue(app.world._sandbox_hunt)
+        app.handle(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=3, pos=(0, 0)))
+        self.assertFalse(app.world._sandbox_hunt)
+
+    def test_collecting_each_sandbox_item_emits_loot(self):
+        w = World(DIFFICULTIES[1], seed=10, sandbox=True)
+        tile = w.player_tile
+        w.stone_pickups = {tile}
+        w.weapon_pickups = {tile}
+        w.battery_pickups = {tile}
+        w.events.clear()
+
+        w._collect_pickups()
+
+        self.assertEqual([event[0] for event in w.events], ["loot", "loot", "loot"])
+        self.assertEqual(w.pebbles, DIFFICULTIES[1].pebbles + 1)
+        self.assertEqual(w.ammo_reserve, STARTING_RESERVE_AMMO + AMMO_PICKUP_AMOUNT)
+        self.assertEqual(w.battery_reserve, STARTING_BATTERY_RESERVE + 1)
+
+    def test_pasos_del_jugador_cambian_al_correr(self):
+        w = World(DIFFICULTIES[1], seed=30)
+        w._blocked = lambda *_: False
+
+        w.move_player(1, 0, False, 0.5)
+        self.assertIn(("player_steps_start", "steps"), w.events)
+        w.events.clear()
+
+        w.move_player(1, 0, True, 0.5)
+        self.assertIn(("player_steps_start", "running_steps"), w.events)
+        w.events.clear()
+
+        w.update(0.5)
+        self.assertFalse(any(event[0] == "player_breath" for event in w.events))
+        w.events.clear()
+
+        w.move_player(0, 0, False, 0.05)
+        self.assertIn(("player_steps_stop",), w.events)
 
     def test_sombras_perlin_deterministas(self):
         first = World(DIFFICULTIES[1], seed=27).floor_darkness
@@ -124,6 +264,28 @@ class Tests(unittest.TestCase):
         self.assertEqual(monster.replans, previous_replans + 1)
         self.assertEqual((monster.cur, monster.nxt), (next_tile, origin))
         self.assertAlmostEqual(monster.t, 0.65)
+
+    def test_piso_ruidoso_emite_evento_para_variantes_de_ruido(self):
+        w = World(DIFFICULTIES[1], seed=31)
+        tile = next(iter(w.noisy))
+
+        w._on_enter_tile(tile)
+
+        self.assertIn("noise_floor", [event[0] for event in w.events])
+
+    def test_correr_no_amplifica_el_ruido_del_piso(self):
+        w = World(DIFFICULTIES[1], seed=32)
+        tile = next(iter(w.noisy))
+
+        with patch.object(w, "emit_noise") as emit_noise:
+            w.sprinting = False
+            w._on_enter_tile(tile)
+            walking_radius = emit_noise.call_args.args[1]
+            w.sprinting = True
+            w._on_enter_tile(tile)
+            running_radius = emit_noise.call_args.args[1]
+
+        self.assertEqual(running_radius, walking_radius)
 
     def test_ruido_fija_y_actualiza_posicion_exacta_por_cinco_segundos(self):
         w = World(DIFFICULTIES[1], seed=13)
@@ -183,6 +345,7 @@ class Tests(unittest.TestCase):
                             for room in w.maze.rooms))
         self.assertTrue(w.reload_weapon())
         self.assertEqual((w.ammo, w.ammo_reserve), (6, 0))
+        self.assertIn(("reload", 1.0, 0.0), w.events)
         self.assertFalse(w.reload_weapon())
 
         stone = next(iter(w.stone_pickups))
@@ -219,6 +382,8 @@ class Tests(unittest.TestCase):
 
                 self.assertTrue(w.shoot_weapon())
                 self.assertEqual(w.ammo, 0)
+                self.assertAlmostEqual(
+                    w.hand_action_until - w.hand_action_started, 0.7)
                 self.assertEqual(w.monster.incapacitated_until, expected[diff.key])
                 self.assertEqual(w.noise_log[-1].kind, "disparo")
                 self.assertTrue(any(event[0] == "gunshot" for event in w.events))
@@ -255,13 +420,8 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(right[1], 0.0, places=5)
         self.assertLess(left[0], -0.99)
 
-    def test_respiracion_del_jugador_y_piedra_visible_hasta_caer(self):
+    def test_piedra_visible_hasta_caer(self):
         w = World(DIFFICULTIES[1], seed=17)
-        w.sprinting = True
-        w.update(0.5)
-        self.assertTrue(any(event[0] == "player_breath" for event in w.events))
-        w.events.clear()
-
         self.assertTrue(w.throw_pebble())
         self.assertEqual(len(w.pebble_projectiles), 1)
         projectile = w.pebble_projectiles[0]
@@ -296,27 +456,66 @@ class Tests(unittest.TestCase):
 
     def test_respiracion_y_banco_de_sonidos(self):
         import pygame
-        from game.audio import Audio, HEY_VOICES, MONSTER_VOICES, SOUND_BANK
+        from game.audio import (Audio, HEY_VOICES, MONSTER_VOICES, NOISE_VARIANTS,
+                                SOUND_BANK)
         self.assertIn("grunido", MONSTER_VOICES)
         pygame.init()
         pygame.mixer.init(22050, -16, 2, 512, allowedchanges=0)
         audio = Audio()
         self.assertEqual(pygame.mixer.get_init(), (22050, -16, 2))
         self.assertAlmostEqual(audio.sounds["breath"].get_length(), 1.25, places=2)
-        self.assertAlmostEqual(audio.sounds["player_breath"].get_length(), 1.0, places=2)
         self.assertAlmostEqual(audio.sounds["creak"].get_length(), 0.3, places=2)
-        for name in ("breath", "player_breath", "gunshot", *SOUND_BANK):
+        custom_sounds = ("steps", "running_steps", "noise1", "noise2", "noise3",
+                         "turn_lantern", "reload", "battery_insert", "loot",
+                         "open_door", "close_door")
+        for name in ("breath", "gunshot", *custom_sounds):
             self.assertIn(name, audio.sounds)
             self.assertGreater(len(audio.sounds[name].get_raw()), 0)
+        for name in SOUND_BANK:
+            self.assertNotIn(name, audio.sounds)
+            self.assertGreater(len(audio._get_sound(name).get_raw()), 0)
+        self.assertLessEqual(len(audio._voice_cache), audio._voice_cache_limit)
+        original_breath = audio.sounds["breath"]
+        channel = Mock()
+        audio.sounds["breath"] = Mock()
+        audio.sounds["breath"].play.return_value = channel
+        audio.set_monster_volume(0.2)
+        audio._play("breath", 1.0, 0.0, front=1.0)
+        left, right = channel.set_volume.call_args.args
+        self.assertAlmostEqual(left, math.sqrt(0.5) * 0.2)
+        self.assertAlmostEqual(right, math.sqrt(0.5) * 0.2)
+        audio.sounds["breath"] = original_breath
+        audio.set_monster_volume(1.0)
         self.assertGreater(audio._pan_gains(-1.0, 0.0)[0],
                            audio._pan_gains(-1.0, 0.0)[1])
         self.assertGreater(audio._pan_gains(1.0, 0.0)[1],
                            audio._pan_gains(1.0, 0.0)[0])
-        audio.handle(("player_breath", 0.8, 0.0, 1.0))
         audio.handle(("monster_breath", 0.8, 0.0, 1.0))
         with patch.object(audio, "_play") as play:
             audio.handle(("step", 0.0, 0.0, 1.0))
             play.assert_called_once_with("step2", 0.19, 0.0, front=1.0)
+        for kind, sound in (("turn_lantern", "turn_lantern"),
+                            ("reload", "reload"),
+                            ("battery_insert", "battery_insert"),
+                            ("loot", "loot"),
+                            ("open_door", "open_door"),
+                            ("close_door", "close_door")):
+            with patch.object(audio, "_play") as play:
+                audio.handle((kind, 0.6, 0.0, 1.0))
+                play.assert_called_once_with(sound, 0.6)
+        for sound in NOISE_VARIANTS:
+            with patch("game.audio.random.choice", return_value=sound):
+                with patch.object(audio, "_play") as play:
+                    audio.handle(("noise_floor", 0.6, 0.0))
+                    play.assert_called_once_with(sound, 0.6)
+        for sound in ("steps", "running_steps"):
+            channel = Mock()
+            with patch.object(audio, "_play", return_value=channel) as play:
+                audio.handle(("player_steps_start", sound))
+                play.assert_called_once_with(
+                    sound, 0.5, 0.0, loops=-1, front=1.0)
+                audio.handle(("player_steps_stop",))
+                channel.stop.assert_called_once_with()
         with patch("game.audio.random.choice", side_effect=lambda choices: choices[0]):
             with patch.object(audio, "_play") as play:
                 audio.handle(("monster_voice", 0.4, 1.0, 0.0))
@@ -382,6 +581,7 @@ class Tests(unittest.TestCase):
 
         app = App(types.SimpleNamespace(dificultad="facil", semilla=9,
                                         debug=False, silencio=True))
+        _finish_startup(app)
         app.world.state = "lost"
         with patch.object(app.audio, "handle") as play_sound:
             app.update_play(0.01)
@@ -484,22 +684,255 @@ class Tests(unittest.TestCase):
 
     def test_render_frame(self):
         import pygame
-        from game.config import RENDER_W, RENDER_H
-        from game.render import Renderer
+        from game.config import FOV, RENDER_SCALE, RENDER_W, RENDER_H
+        from game.render import PLANE_SAMPLE_STEP, Renderer
         pygame.init()
         pygame.display.set_mode((RENDER_W, RENDER_H))
         w = World(DIFFICULTIES[1], seed=4)
         renderer = Renderer(w.maze)
-        self.assertEqual(renderer.monster_sprites[0].get_size(), (64, 128))
-        self.assertEqual(renderer.monster_sprites[0].get_at((32, 10)), (6, 5, 7, 255))
-        self.assertNotEqual(pygame.image.tostring(renderer.monster_sprites[0], "RGBA"),
-                            pygame.image.tostring(renderer.monster_sprites[1], "RGBA"))
+        assets = os.path.join(os.path.dirname(__file__), "..", "game", "assets")
+        atlas_specs = (
+            ("hold_atlas.png", renderer.hold_frames),
+            ("hand_atlas.png", renderer.hand_frames),
+            ("idlegun_atlas.png", renderer.idlegun_frames),
+            ("gunshot_atlas.png", renderer.gunshot_frames),
+        )
+        original_bytes = 0
+        trimmed_bytes = 0
+        for filename, frames in atlas_specs:
+            atlas = pygame.image.load(os.path.join(assets, filename)).convert_alpha()
+            original_bytes += atlas.get_pitch() * atlas.get_height()
+            trimmed_bytes += sum(frame.surface.get_pitch() * frame.surface.get_height()
+                                 for frame in frames)
+            raw_frame = pygame.transform.smoothscale(
+                atlas.subsurface((128, 0, 128, 230)),
+                (round(128 * RENDER_SCALE), round(230 * RENDER_SCALE)))
+            frame = frames[1]
+            canvas = pygame.Surface(frame.canvas_size, pygame.SRCALPHA)
+            canvas.blit(frame.surface, frame.offset)
+            actual = pygame.Surface(frame.canvas_size)
+            expected = actual.copy()
+            actual.fill((19, 23, 27))
+            expected.fill((19, 23, 27))
+            actual.blit(canvas, (0, 0))
+            expected.blit(raw_frame, (0, 0))
+            self.assertEqual(pygame.image.tostring(actual, "RGB"),
+                             pygame.image.tostring(expected, "RGB"))
+            if filename == "hand_atlas.png":
+                actual_left = renderer._left_hand_image(frame)
+                expected_left = pygame.transform.smoothscale(
+                    pygame.transform.flip(raw_frame, True, False),
+                    (round(frame.canvas_size[0] * 1.15),
+                     round(frame.canvas_size[1] * 1.15)))
+                actual = pygame.Surface(expected_left.get_size())
+                expected = actual.copy()
+                actual.fill((19, 23, 27))
+                expected.fill((19, 23, 27))
+                actual.blit(actual_left, (0, 0))
+                expected.blit(expected_left, (0, 0))
+                self.assertEqual(pygame.image.tostring(actual, "RGB"),
+                                 pygame.image.tostring(expected, "RGB"))
+        self.assertLess(trimmed_bytes, original_bytes * 0.6)
+        self.assertEqual(renderer.monster_frame.get_size(), (180, 330))
+        self.assertEqual(renderer.plane_samples.get_size(), (
+            (RENDER_W + PLANE_SAMPLE_STEP - 1) // PLANE_SAMPLE_STEP,
+            (RENDER_H + PLANE_SAMPLE_STEP - 1) // PLANE_SAMPLE_STEP))
+        idle_pose = renderer._monster_image(w).copy()
+        w.monster.idle = 0.0
+        w.monster.cur = w.monster.here
+        w.monster.nxt = w.maze.adj[w.monster.cur][0]
+        w.monster.t = 0.2
+        w.time = 0.25
+        first_walk_pose = renderer._monster_image(w).copy()
+        w.time = 0.5
+        second_walk_pose = renderer._monster_image(w).copy()
+        self.assertNotEqual(pygame.image.tostring(idle_pose, "RGBA"),
+                            pygame.image.tostring(first_walk_pose, "RGBA"))
+        self.assertNotEqual(pygame.image.tostring(first_walk_pose, "RGBA"),
+                            pygame.image.tostring(second_walk_pose, "RGBA"))
+        noisy_tile = next(iter(w.noisy))
+        quiet_tile = next(tile for tile in w.maze.floor if tile not in w.noisy)
+        self.assertIs(renderer._floor_texture_for(w, noisy_tile),
+                      renderer.sound_floor_texture)
+        self.assertIn(renderer._floor_texture_for(w, quiet_tile),
+                      renderer.floor_textures)
+        self.assertEqual(renderer.floor_textures[0].get_size(), (128, 128))
+        self.assertEqual(renderer.sound_floor_texture.get_size(), (128, 128))
+        self.assertEqual(renderer.ceiling_texture.get_size(), (128, 128))
+        lantern_color = renderer.lantern_sprite.get_at((80, 40))
+        self.assertEqual(lantern_color.r, lantern_color.g)
+        self.assertEqual(lantern_color.g, lantern_color.b)
+
+        class BlitRecorder:
+            def __init__(self):
+                self.calls = []
+
+            def blit(self, image, position):
+                self.calls.append((image, position))
+
+        recorder = BlitRecorder()
+        left_position = (-round(12 * RENDER_SCALE),
+                         RENDER_H - renderer.lantern_sprite.get_height()
+                         + round(8 * RENDER_SCALE))
+        right_position = (
+            RENDER_W - renderer.lantern_sprite.get_width() + round(12 * RENDER_SCALE),
+            RENDER_H - renderer.lantern_sprite.get_height() + round(8 * RENDER_SCALE))
+        renderer._draw_hand(recorder, w, w.time, 0)
+        self.assertTrue(any(image is renderer.lantern_sprite and position == left_position
+                            for image, position in recorder.calls))
+        recorder.calls.clear()
+        renderer._draw_hand(recorder, w, w.time, 2)
+        self.assertTrue(any(image is renderer.lantern_sprite_flipped
+                            and position == right_position
+                            for image, position in recorder.calls))
+
+        w.hand_action = "lantern_reload"
+        w.hand_action_until = w.time + 1.0
+        w.battery_reserve = 1
+        recorder.calls.clear()
+        renderer._draw_hand(recorder, w, w.time, 2)
+        self.assertTrue(any(image.get_width() > round(128 * RENDER_SCALE)
+                            and image.get_height() > round(230 * RENDER_SCALE)
+                            and position[0] == round(4 * RENDER_SCALE)
+                            for image, position in recorder.calls))
+
         self.assertTrue(w.throw_pebble())
         w.pebble_projectiles[0]["elapsed"] = w.pebble_projectiles[0]["duration"] * 0.4
-        renderer.render(pygame.Surface((RENDER_W, RENDER_H)), w)
+        w.toggle_lantern()
+        sprite_calls = []
+        draw_sprite = renderer._sprite
+
+        def record_sprite(*args, **kwargs):
+            if args[1] is renderer.monster_frame:
+                sprite_calls.append(args)
+            return draw_sprite(*args, **kwargs)
+
+        with patch.object(renderer, "_sprite", side_effect=record_sprite):
+            renderer.render(pygame.Surface((RENDER_W, RENDER_H)), w)
+        monster_call = sprite_calls[0]
+        self.assertTrue(math.isinf(monster_call[11]))
+        self.assertEqual(monster_call[12], 1.0)
+
+        sandbox = World(DIFFICULTIES[1], seed=4, sandbox=True)
+        sandbox_renderer = Renderer(sandbox.maze)
+        sandbox_renderer.render(pygame.Surface((RENDER_W, RENDER_H)), sandbox)
+        self.assertFalse(sandbox.lantern_on)
+        sandbox_renderer.zbuf = [float("inf")] * RENDER_W
+        sandbox_renderer.plane_samples.fill((0, 0, 0, 0))
+        sandbox_renderer._plane_maps_key = None
+        dx, dy = math.cos(sandbox.angle), math.sin(sandbox.angle)
+        sandbox_renderer._draw_floor(
+            sandbox_renderer.plane_samples, sandbox, sandbox.px, sandbox.py,
+            dx, dy, -dy * FOV, dx * FOV, 0.0)
+        self.assertEqual(int(sandbox_renderer._plane_alpha.sum()), 0)
+
+        sprite = pygame.Surface((8, 8), pygame.SRCALPHA)
+        sprite.fill((255, 255, 255, 255))
+        sprite_surface = pygame.Surface((RENDER_W, RENDER_H), pygame.SRCALPHA)
+        sandbox_renderer._sprite(
+            sprite_surface, sprite, 6.5, 1.5, 1.5, 1.5, 1.0, 0.0,
+            0.0, -0.66, 0.3, 1.8, 1.0, light=0.0)
+        self.assertEqual(int(pygame.surfarray.array_alpha(sprite_surface).sum()), 0)
+        sandbox_renderer._sprite(
+            sprite_surface, sprite, 6.5, 1.5, 1.5, 1.5, 1.0, 0.0,
+            0.0, -0.66, 0.3, 1.8, 1.0, light=float("inf"))
+        self.assertGreater(int(pygame.surfarray.array_alpha(sprite_surface).sum()), 0)
         self.assertGreater(len(renderer._wall_column_cache), 0)
         self.assertLessEqual(len(renderer._wall_column_cache),
                              renderer._wall_column_cache_limit)
+
+    def test_linterna_y_pilas_se_agotan_y_recargan(self):
+        w = World(DIFFICULTIES[1], seed=28)
+        self.assertEqual(w.battery_reserve, STARTING_BATTERY_RESERVE)
+        self.assertEqual(len(w.battery_pickups), 6)
+        battery = next(iter(w.battery_pickups))
+        w.px, w.py = battery[0] + 0.5, battery[1] + 0.5
+        w.player_tile = battery
+        w.update(0.01)
+        self.assertEqual(w.battery_reserve, STARTING_BATTERY_RESERVE + 1)
+        self.assertNotIn(battery, w.battery_pickups)
+
+        w.lantern_charge = 0.4
+        self.assertTrue(w.toggle_lantern())
+        self.assertIn(("turn_lantern", 1.0, 0.0), w.events)
+        w.update(1.0)
+        self.assertEqual(w.lantern_charge, 0)
+        self.assertFalse(w.lantern_on)
+        self.assertFalse(w.toggle_lantern())
+        self.assertTrue(w.recharge_lantern())
+        self.assertEqual(w.lantern_charge, 100.0)
+        self.assertEqual(w.battery_reserve, STARTING_BATTERY_RESERVE)
+        self.assertIn(("battery_insert", 1.0, 0.0), w.events)
+        self.assertFalse(w.recharge_lantern())
+
+    def test_click_con_linterna_recarga_y_r_solo_recarga_arma(self):
+        import pygame
+        from game.app import App, PLAY
+
+        w = World(DIFFICULTIES[1], seed=29)
+        w.lantern_charge = 20
+        w.battery_reserve = 1
+        w.ammo = 0
+        w.ammo_reserve = 3
+        app = App.__new__(App)
+        app.scene, app.world, app.selected_slot = PLAY, w, 2
+
+        app.handle(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=1, pos=(0, 0)))
+
+        self.assertEqual(w.lantern_charge, 100.0)
+        self.assertEqual(w.battery_reserve, 0)
+        self.assertEqual(w.hand_action, "lantern_reload")
+
+        w.lantern_charge = 20
+        w.battery_reserve = 1
+        app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_r))
+        self.assertEqual(w.ammo, 3)
+        self.assertEqual(w.ammo_reserve, 0)
+        self.assertEqual(w.lantern_charge, 20)
+        self.assertEqual(w.battery_reserve, 1)
+
+    def test_mouse_capturado_mira_y_el_scroll_cambia_slot(self):
+        import types
+        import pygame
+        from game.app import App, PLAY
+        from game.config import SCREEN_H, SCREEN_W
+
+        app = App.__new__(App)
+        app.scene = PLAY
+        app.selected_slot = 0
+        app.world = types.SimpleNamespace(angle=0.0)
+        app.look_pitch = 0.0
+        app.display = pygame.Surface((SCREEN_W, SCREEN_H))
+        app.handle(pygame.event.Event(
+            pygame.MOUSEMOTION, rel=(20, -20), pos=(500, 250), buttons=(0, 0, 0)))
+        self.assertAlmostEqual(app.world.angle, 0.05)
+        self.assertAlmostEqual(app.look_pitch, 0.05)
+        app.handle(pygame.event.Event(pygame.MOUSEWHEEL, y=-1))
+        self.assertEqual(app.selected_slot, 1)
+
+    def test_pantalla_completa_se_puede_alternar(self):
+        import types
+        import pygame
+        from game.app import App
+        from game.config import SCREEN_H, SCREEN_W
+
+        app = App(types.SimpleNamespace(dificultad=None, semilla=None,
+                                        debug=False, silencio=True))
+        self.assertTrue(app.fullscreen)
+        self.assertTrue(app.display.get_flags() & pygame.FULLSCREEN)
+        self.assertEqual(app.screen.get_size(), (SCREEN_W, SCREEN_H))
+        app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F11))
+        self.assertFalse(app.fullscreen)
+        self.assertFalse(app.display.get_flags() & pygame.FULLSCREEN)
+        app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F11))
+        self.assertTrue(app.fullscreen)
+        try:
+            self.assertTrue(app.display.get_flags() & pygame.FULLSCREEN)
+            self.assertEqual(app.screen.get_size(), (SCREEN_W, SCREEN_H))
+        finally:
+            app._generation_executor.shutdown(wait=True, cancel_futures=True)
+            pygame.quit()
 
     # ---------------------------------------------------------------- novedades
     def _near_monster(self, w, steps):
@@ -564,36 +997,38 @@ class Tests(unittest.TestCase):
         self.assertIsNotNone(w.monster.last_plan)
         self.assertEqual(w.monster.last_plan["algo"], "astar")
 
-    def test_modo_dev_dibuja_y_casilla_funciona(self):
-        import types
+    def test_modo_dev_f1_global_y_boton_solo_en_menu(self):
         import pygame
-        from game.app import App
-        app = App(types.SimpleNamespace(dificultad="dificil", semilla=2, debug=False, silencio=True))
-        app.world.monster.deaf_until = 0.0
-        app.world.monster._new_patrol()
-        app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=3, pos=(0, 0)))
-        self.assertEqual(app.world.noise_log[-1].kind, "grito")
-        app.dev = True
-        for _ in range(5):
-            app.update_play(1 / 60)
-            app.draw_play()
-            app.draw_dev_checkbox()
-        self.assertEqual(pygame.display.get_surface().get_size(), (SCREEN_W, 540))
-        # en pausa el ratón está libre: un clic sobre la casilla la apaga
-        app.scene = "pause"
-        app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=app.dev_box.center))
-        self.assertFalse(app.dev)
-        app.handle(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=app.dev_box.center))
-        self.assertTrue(app.dev)
+        from game.app import App, MENU, PAUSE, PLAY
+        app = App.__new__(App)
+        app.dev = False
+        app.scene = PLAY
+        app.selected_slot = 4
+        app.dev_box = pygame.Rect(10, 10, 20, 20)
+        app.display = pygame.Surface((SCREEN_W, SCREEN_H))
+
         app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F1))
+        self.assertTrue(app.dev)
+        app.handle(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=1, pos=app.dev_box.center))
+        self.assertTrue(app.dev)
+        app.scene = PAUSE
+        app.handle(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=1, pos=app.dev_box.center))
+        self.assertTrue(app.dev)
+        app.scene = MENU
+        app.handle(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=1, pos=app.dev_box.center))
         self.assertFalse(app.dev)
-        self.assertEqual(pygame.display.get_surface().get_size(), (SCREEN_W, 540))
+        app.handle(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_F1))
+        self.assertTrue(app.dev)
 
     def test_partida_larga_sin_errores(self):
         import types
         from game.app import App
         for d in ("facil", "medio", "dificil"):
             app = App(types.SimpleNamespace(dificultad=d, semilla=11, debug=True, silencio=True))
+            _finish_startup(app)
             app.world.monster.deaf_until = 0.0
             for i in range(480):                    # ~8 s simulados
                 if i % 120 == 0:

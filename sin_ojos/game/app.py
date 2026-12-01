@@ -1,6 +1,8 @@
 """Ventana, menús, HUD y bucle principal."""
 import math
 import random
+import warnings
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -8,7 +10,8 @@ import pygame
 
 from .audio import Audio
 from .config import (SCREEN_W, SCREEN_H, SPRINT_MAX, RENDER_W, RENDER_H, FPS,
-                     DIFFICULTIES, BY_KEY, MAGAZINE_SIZE)
+                     DIFFICULTIES, BY_KEY, MAGAZINE_SIZE,
+                     LANTERN_BATTERY_CAPACITY)
 from .debug_view import DevView
 from .render import Renderer
 from .world import World, PLAYING, LOST
@@ -26,7 +29,14 @@ class App:
     def __init__(self, args):
         pygame.init()
         self.dev = getattr(args, "debug", False)     # modo dev (casilla / F1)
-        self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        self.fullscreen = True
+        self._display_fullscreen = None
+        self._scaled_display = False
+        self.display = None
+        self._sync_window()
+        self.screen = pygame.Surface((SCREEN_W, SCREEN_H)).convert()
+        pygame.event.set_grab(False)
+        pygame.mouse.set_visible(True)
         pygame.display.set_caption("EYELESS")
         self.view = pygame.Surface((RENDER_W, RENDER_H)).convert()
         self.clock = pygame.time.Clock()
@@ -56,6 +66,10 @@ class App:
         self.show_map = True
         self.world = None
         self.renderer = None
+        self._minimap_cache_key = None
+        self._minimap_cache = None
+        self._inventory_icons = {}
+        self._text_cache = OrderedDict()
         self._generation_executor = ThreadPoolExecutor(max_workers=1,
                                    thread_name_prefix="maze-generator")
         self._generation_future = None
@@ -63,6 +77,7 @@ class App:
         self._loading_elapsed = 0.0
         self._loading_error = None
         self.selected_slot = 0
+        self.look_pitch = 0.0
         self.seed_arg = getattr(args, "semilla", None)
         if getattr(args, "dificultad", None):
             self.sel = DIFFICULTIES.index(BY_KEY[args.dificultad])
@@ -70,32 +85,42 @@ class App:
 
     # ---------------------------------------------------------- flujo
     def start_game(self):
-        diff = DIFFICULTIES[self.sel]
+        self._loading_sandbox = self.sel == len(DIFFICULTIES)
+        diff = DIFFICULTIES[min(self.sel, len(DIFFICULTIES) - 1)]
         seed = self.seed_arg
         self.seed_arg = None
         self.selected_slot = 0
+        self.look_pitch = 0.0
         self._jumpscare_played = False
         self.world = None
         self.renderer = None
         self._loading_diff = diff
         self._loading_elapsed = 0.0
         self._loading_error = None
-        self._generation_future = self._generation_executor.submit(World, diff, seed)
+        self._generation_future = self._generation_executor.submit(
+            World, diff, seed, sandbox=self._loading_sandbox)
         self.scene = LOADING
         self._sync_window()
-        self.audio.stop()
         self.grab(False)
+        self.audio.stop()
 
     def _finish_generation(self):
         try:
             self.world = self._generation_future.result()
             self.renderer = Renderer(self.world.maze)
+            self._inventory_icons = {
+                "pebble": pygame.transform.scale(self.renderer.pebble_sprite, (27, 27)),
+                "weapon": pygame.transform.scale(self.renderer.weapon_sprite, (32, 22)),
+                "lantern": pygame.transform.smoothscale(self.renderer.lantern_sprite, (30, 20)),
+                "battery": pygame.transform.smoothscale(self.renderer.battery_sprite, (34, 20)),
+            }
+            self.audio.set_monster_volume(0.2 if self.world.sandbox else 1.0)
         except Exception as error:
             self._loading_error = str(error)
             self.scene = MENU
             self._generation_future = None
             return
-        self.show_map = self._loading_diff.minimap != "off"
+        self.show_map = (self.world.sandbox or self._loading_diff.minimap != "off")
         self._generation_future = None
         self.scene = PLAY
         self.audio.ambient()
@@ -105,7 +130,8 @@ class App:
         self._loading_elapsed += dt
         self.screen.fill((7, 8, 10))
         center = (SCREEN_W // 2, SCREEN_H // 2)
-        self.text("GENERANDO LABERINTO", self.f, (190, 190, 195),
+        title = "PREPARANDO SANDBOX" if self._loading_sandbox else "GENERANDO LABERINTO"
+        self.text(title, self.f, (190, 190, 195),
                   (center[0], center[1] - 25), center=True, shadow=False)
         track = pygame.Rect(center[0] - 110, center[1] + 20, 220, 4)
         pygame.draw.rect(self.screen, (44, 46, 50), track)
@@ -114,12 +140,6 @@ class App:
         pygame.draw.rect(self.screen, (165, 165, 170),
                          (segment_x, track.y, 55, track.height))
 
-    def grab(self, on):
-        pygame.event.set_grab(on)
-        pygame.mouse.set_visible(not on)
-        if on:
-            pygame.mouse.get_rel()
-
     def to_menu(self):
         self.audio.stop()
         self.grab(False)
@@ -127,17 +147,62 @@ class App:
         self._sync_window()
 
     def _sync_window(self):
-        if pygame.display.get_surface().get_size() != (SCREEN_W, SCREEN_H):
-            self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        if self._display_fullscreen == self.fullscreen:
+            return
+        if self.fullscreen:
+            try:
+                self.display = pygame.display.set_mode(
+                    (SCREEN_W, SCREEN_H), pygame.FULLSCREEN | pygame.SCALED)
+                self._scaled_display = True
+            except pygame.error as error:
+                info = pygame.display.Info()
+                size = (info.current_w or SCREEN_W, info.current_h or SCREEN_H)
+                self.display = pygame.display.set_mode(size, pygame.FULLSCREEN)
+                self._scaled_display = False
+                warnings.warn(
+                    f"SDL scaled fullscreen unavailable ({error}); using software scaling.",
+                    RuntimeWarning, stacklevel=2)
+        else:
+            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), 0)
+            self._scaled_display = False
+        self._display_fullscreen = self.fullscreen
+
+    def _logical_mouse_pos(self, position):
+        display_w, display_h = self.display.get_size()
+        return (int(position[0] * SCREEN_W / display_w),
+                int(position[1] * SCREEN_H / display_h))
+
+    def grab(self, on):
+        pygame.event.set_grab(on)
+        pygame.mouse.set_visible(not on)
+        if on:
+            pygame.mouse.get_rel()
+
+    def toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        self._sync_window()
+        self.grab(self.scene == PLAY)
 
     def toggle_dev(self):
         self.dev = not self.dev
-        self._sync_window()
 
     # ---------------------------------------------------------- eventos
     def handle(self, e):
         if e.type == pygame.QUIT:
             self.running = False
+            return
+        if e.type == pygame.MOUSEWHEEL:
+            if self.scene == PLAY:
+                self.selected_slot = (self.selected_slot - e.y) % 5
+            return
+        if e.type == pygame.MOUSEMOTION:
+            if self.scene == PLAY:
+                display_w, display_h = self.display.get_size()
+                rel_x = e.rel[0] * SCREEN_W / display_w
+                rel_y = e.rel[1] * SCREEN_H / display_h
+                self.world.angle += rel_x * 0.0025
+                self.look_pitch = max(
+                    -0.65, min(0.65, self.look_pitch - rel_y * 0.0025))
             return
         if e.type == pygame.MOUSEBUTTONDOWN:
             if self.scene == PLAY and e.button == 1:
@@ -146,19 +211,32 @@ class App:
                 elif self.selected_slot == 0:
                     self.world.throw_pebble()
             elif self.scene == PLAY and e.button == 3:
-                self.world.shout()
-            elif e.button == 1 and self.dev_box.inflate(110, 8).collidepoint(e.pos):
+                if self.world.sandbox:
+                    self.world.toggle_sandbox_hunt()
+                else:
+                    self.world.shout()
+            elif (self.scene == MENU and e.button == 1
+                  and self.dev_box.inflate(110, 8).collidepoint(
+                    self._logical_mouse_pos(e.pos))):
                 self.toggle_dev()
                 return
+            if self.scene == PLAY and e.button == 1 and self.selected_slot == 2:
+                self.world.recharge_lantern()
         if e.type != pygame.KEYDOWN:
             return
         k = e.key
+        if k == pygame.K_F11:
+            self.toggle_fullscreen()
+            return
+        if k == pygame.K_F1:
+            self.toggle_dev()
+            return
         if self.scene == MENU:
             if k in (pygame.K_UP, pygame.K_w):
-                self.sel = (self.sel - 1) % 3
+                self.sel = (self.sel - 1) % (len(DIFFICULTIES) + 1)
             elif k in (pygame.K_DOWN, pygame.K_s):
-                self.sel = (self.sel + 1) % 3
-            elif k in (pygame.K_1, pygame.K_2, pygame.K_3):
+                self.sel = (self.sel + 1) % (len(DIFFICULTIES) + 1)
+            elif k in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
                 self.sel = k - pygame.K_1
                 self.start_game()
             elif k in (pygame.K_RETURN, pygame.K_SPACE):
@@ -167,6 +245,8 @@ class App:
                 self.running = False
         elif self.scene == PLAY:
             if k == pygame.K_ESCAPE:
+                if self.world.stop_player_steps():
+                    self.audio.handle(("player_steps_stop",))
                 self.scene = PAUSE
                 self.grab(False)
             elif pygame.K_1 <= k <= pygame.K_5:
@@ -174,30 +254,24 @@ class App:
             elif k == pygame.K_SPACE:
                 self.world.throw_pebble()
             elif k == pygame.K_f:
-                self.world.shoot_weapon()
+                self.world.toggle_lantern()
             elif k == pygame.K_r:
                 self.world.reload_weapon()
             elif k == pygame.K_e:
                 self.world.interact_door()
             elif k == pygame.K_TAB and self.world.diff.minimap != "off":
                 self.show_map = not self.show_map
-            elif k == pygame.K_F1:
-                self.toggle_dev()
         elif self.scene == PAUSE:
             if k == pygame.K_ESCAPE:
                 self.scene = PLAY
                 self.grab(True)
             elif k == pygame.K_m:
                 self.to_menu()
-            elif k == pygame.K_F1:
-                self.toggle_dev()
         elif self.scene == END:
             if k == pygame.K_RETURN:
                 self.start_game()
             elif k in (pygame.K_m, pygame.K_ESCAPE):
                 self.to_menu()
-            elif k == pygame.K_F1:
-                self.toggle_dev()
 
     # ---------------------------------------------------------- actualización
     def update_play(self, dt):
@@ -207,8 +281,7 @@ class App:
             fwd = (keys[pygame.K_w] or keys[pygame.K_UP]) - (keys[pygame.K_s] or keys[pygame.K_DOWN])
             strafe = keys[pygame.K_d] - keys[pygame.K_a]
             turn = keys[pygame.K_RIGHT] - keys[pygame.K_LEFT]
-            rel = pygame.mouse.get_rel()[0]
-            w.angle += turn * 2.2 * dt + rel * 0.0025
+            w.angle += turn * 2.2 * dt
             ca, sa = math.cos(w.angle), math.sin(w.angle)
             sprint = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
             w.move_player(ca * fwd - sa * strafe, sa * fwd + ca * strafe, sprint, dt)
@@ -228,15 +301,27 @@ class App:
 
     # ---------------------------------------------------------- dibujo
     def text(self, s, font, color, pos, center=False, shadow=True):
-        img = font.render(s, True, color)
+        img = self._text_surface(s, font, color)
         r = img.get_rect()
         if center:
             r.center = pos
         else:
             r.topleft = pos
         if shadow:
-            self.screen.blit(font.render(s, True, (0, 0, 0)), r.move(2, 2))
+            self.screen.blit(self._text_surface(s, font, (0, 0, 0)), r.move(2, 2))
         self.screen.blit(img, r)
+
+    def _text_surface(self, text, font, color):
+        key = (id(font), text, tuple(color))
+        image = self._text_cache.get(key)
+        if image is None:
+            image = font.render(text, True, color)
+            self._text_cache[key] = image
+            if len(self._text_cache) > 96:
+                self._text_cache.popitem(last=False)
+        else:
+            self._text_cache.move_to_end(key)
+        return image
 
     def draw_menu(self):
         s = self.screen
@@ -248,28 +333,29 @@ class App:
         self.text("EYELESS", self.menu_title_font, (185, 185, 190), (48, 61))
         self.text("NO PUEDE VERTE. SOLO PUEDE OÍRTE.", self.menu_small_font,
                   (122, 122, 128), (51, 119), shadow=False)
-        descriptions = (
-            "Persigue sin encontrar siempre el camino mas corto.",
-            "Busca la ruta mas corta por los pasillos.",
-            "Calcula una ruta segun donde cree que estas.",
+        options = (
+            ("FÁCIL", "DFS / Rodeos y persecuciones impredecibles."),
+            ("MEDIO", "BFS / Siempre busca la ruta mas corta."),
+            ("DIFÍCIL", "A* / Predice dónde podrías estar."),
+            ("SANDBOX", "Arena abierta / Prueba armas y objetos sin peligro."),
         )
-        for i, d in enumerate(DIFFICULTIES):
-            y = 174 + i * 82
+        for i, (label, description) in enumerate(options):
+            y = 160 + i * 62
             on = i == self.sel
             col = (218, 218, 222) if on else (133, 133, 140)
             if on:
-                pygame.draw.rect(s, (12, 12, 14), (39, y - 9, 490, 67), border_radius=2)
-                pygame.draw.rect(s, (104, 35, 40), (39, y - 9, 2, 67))
-            self.text(f"{i + 1}.  {d.label.upper()}", self.menu_option_font, col, (54, y))
-            self.text(f"IA {d.algorithm.upper()}  /  {descriptions[i]}", self.menu_desc_font,
+                pygame.draw.rect(s, (12, 12, 14), (39, y - 7, 490, 54), border_radius=2)
+                pygame.draw.rect(s, (104, 35, 40), (39, y - 7, 2, 54))
+            self.text(f"{i + 1}.  {label}", self.menu_option_font, col, (54, y))
+            self.text(description, self.menu_desc_font,
                       (134, 134, 140) if on else (100, 100, 106),
-                      (57, y + 34), shadow=False)
-        self.text("↑ / ↓   ELEGIR      ENTER   COMENZAR      ESC   SALIR",
-                  self.menu_small_font, (130, 130, 136), (49, 435), shadow=False)
-        self.text("WASD MOVER   ·   SHIFT CORRER   ·   ESPACIO PIEDRA   ·   E PUERTAS",
-                  self.menu_small_font, (94, 94, 100), (49, 475), shadow=False)
-        self.text("F / CLIC DISPARAR   ·   CLIC DERECHO GRITAR",
-                  self.menu_small_font, (94, 94, 100), (49, 502), shadow=False)
+                      (57, y + 28), shadow=False)
+        self.text("↑ / ↓ ELEGIR   ·   ENTER COMENZAR   ·   ESC SALIR",
+                  self.menu_small_font, (130, 130, 136), (49, 414), shadow=False)
+        self.text("1-3 DIFICULTAD   ·   4 SANDBOX   ·   WASD MOVER   ·   MOUSE MIRAR   ·   SHIFT CORRER",
+                  self.menu_small_font, (94, 94, 100), (49, 447), shadow=False)
+        self.text("ESPACIO PIEDRA   ·   E PUERTAS   ·   F LINTERNA   ·   CLIC DISPARAR   ·   F11 PANTALLA COMPLETA",
+                  self.menu_small_font, (94, 94, 100), (49, 495), shadow=False)
 
     def draw_minimap(self):
         w = self.world
@@ -277,34 +363,57 @@ class App:
         mode = w.diff.minimap
         ts = 5
         ox = oy = 12
-        bg = pygame.Surface((m.w * ts + 8, m.h * ts + 8), pygame.SRCALPHA)
-        bg.fill((0, 0, 0, 150))
-        self.screen.blit(bg, (ox - 4, oy - 4))
-        for y in range(m.h):
-            for x in range(m.w):
-                t = (x, y)
-                if mode == "near" and t not in w.explored:
-                    continue
-                r = (ox + x * ts, oy + y * ts, ts, ts)
-                if t in m.doors:
-                    color = (54, 135, 101) if m.doors[t] else (145, 91, 48)
-                    pygame.draw.rect(self.screen, color, r)
-                elif m.grid[y][x]:
-                    pygame.draw.rect(self.screen, (90, 90, 100), r)
-                elif t == w.exit:
-                    pygame.draw.rect(self.screen, (80, 230, 120), r)
-                elif t in w.blue_points:
-                    pygame.draw.rect(self.screen, (28, 28, 34), r)
-                    pygame.draw.circle(self.screen, (65, 155, 255),
-                                       (ox + x * ts + ts // 2, oy + y * ts + ts // 2), 2)
-                elif t in w.noisy and (mode == "full" or t in w.revealed_noisy):
-                    shade = min(0.55, w.floor_darkness.get(t, 0.0) + 0.055)
-                    color = tuple(int(c * (1 - shade)) for c in (28, 28, 34))
-                    pygame.draw.rect(self.screen, color, r)
-                else:
-                    shade = w.floor_darkness.get(t, 0.0)
-                    color = tuple(int(c * (1 - shade)) for c in (28, 28, 34))
-                    pygame.draw.rect(self.screen, color, r)
+        cache_key = (
+            id(w), mode, tuple(sorted(m.doors.items())), frozenset(w.blue_points),
+            frozenset(w.explored) if mode == "near" else None,
+            frozenset(w.revealed_noisy) if mode != "full" else None,
+        )
+        if cache_key != self._minimap_cache_key:
+            bg = pygame.Surface((m.w * ts + 8, m.h * ts + 8), pygame.SRCALPHA)
+            bg.fill((0, 0, 0, 150))
+            for y in range(m.h):
+                for x in range(m.w):
+                    tile = (x, y)
+                    if mode == "near" and tile not in w.explored:
+                        continue
+                    rect = (4 + x * ts, 4 + y * ts, ts, ts)
+                    if tile in m.doors:
+                        color = (54, 135, 101) if m.doors[tile] else (145, 91, 48)
+                        pygame.draw.rect(bg, color, rect)
+                    elif m.grid[y][x]:
+                        pygame.draw.rect(bg, (90, 90, 100), rect)
+                    elif tile == w.exit:
+                        pygame.draw.rect(bg, (126, 78, 70), rect)
+                    elif tile in w.blue_points:
+                        pygame.draw.rect(bg, (28, 28, 34), rect)
+                        pygame.draw.circle(
+                            bg, (65, 155, 255),
+                            (rect[0] + ts // 2, rect[1] + ts // 2), 2)
+                    elif tile in w.noisy and (mode == "full"
+                                              or tile in w.revealed_noisy):
+                        shade = min(0.55, w.floor_darkness.get(tile, 0.0) + 0.055)
+                        color = tuple(int(c * (1 - shade)) for c in (28, 28, 34))
+                        pygame.draw.rect(bg, color, rect)
+                    else:
+                        shade = w.floor_darkness.get(tile, 0.0)
+                        color = tuple(int(c * (1 - shade)) for c in (28, 28, 34))
+                        pygame.draw.rect(bg, color, rect)
+            self._minimap_cache_key = cache_key
+            self._minimap_cache = bg
+        self.screen.blit(self._minimap_cache, (ox - 4, oy - 4))
+        if w.sandbox:
+            for pickups, color in (
+                    (w.stone_pickups, (170, 170, 180)),
+                    (w.weapon_pickups, (220, 180, 90)),
+                    (w.battery_pickups, (115, 190, 130))):
+                for x, y in pickups:
+                    pygame.draw.circle(
+                        self.screen, color,
+                        (ox + x * ts + ts // 2, oy + y * ts + ts // 2), 2)
+            monster_x, monster_y = w.monster.here
+            pygame.draw.circle(
+                self.screen, (185, 65, 75),
+                (ox + monster_x * ts + ts // 2, oy + monster_y * ts + ts // 2), 2)
         px, py = ox + w.px * ts, oy + w.py * ts
         pygame.draw.circle(self.screen, (255, 255, 255), (px, py), 3)
         pygame.draw.line(self.screen, (255, 255, 255), (px, py),
@@ -314,8 +423,10 @@ class App:
         w = self.world
         mm, ss = divmod(int(w.time), 60)
         self.text(f"{mm:02d}:{ss:02d}", self.f_small, (170, 170, 180), (SCREEN_W - 70, 14))
-        self.text(w.exit_hint(), self.f_small, (170, 210, 180),
-                  (SCREEN_W // 2, 24), True)
+        sandbox_action = "DETENER" if w._sandbox_hunt else "ACTIVAR"
+        hint = (f"SANDBOX · CLIC DERECHO: {sandbox_action} PERSECUCIÓN · SIN DAÑO"
+                if w.sandbox else w.exit_hint())
+        self.text(hint, self.f_small, (170, 210, 180), (SCREEN_W // 2, 24), True)
         self.draw_inventory()
         stamina_rect = pygame.Rect(16, SCREEN_H - 22, 100, 10)
         pygame.draw.rect(self.screen, (32, 32, 38), stamina_rect)
@@ -332,9 +443,10 @@ class App:
             img = self.f_mid.render("¡ruido!", True, (230, 60, 60))
             img.set_alpha(a)
             self.screen.blit(img, img.get_rect(center=(SCREEN_W // 2, 60)))
-        if w.time < w.diff.grace:
-            self.text("Algo duerme en el laberinto... encuentra la luz verde.", self.f_small,
-                      (150, 150, 160), (SCREEN_W // 2, SCREEN_H - 94), True)
+        if not w.sandbox and w.time < w.diff.grace:
+            self.text("Enciende tu linterna (F)... encuentra la puerta de salida, No dejes que te atrape.",
+                      self.f_small, (150, 150, 160),
+                      (SCREEN_W // 2, SCREEN_H - 94), True)
         if w.time < w.monster.incapacitated_until:
             remaining = math.ceil(w.monster.incapacitated_until - w.time)
             self.text(f"Monstruo incapacitado: {remaining} s", self.f_small,
@@ -361,14 +473,24 @@ class App:
                       (x + 3, top + 1), shadow=False)
 
             if index == 0:
-                icon = pygame.transform.scale(self.renderer.pebble_sprite, (27, 27))
+                icon = self._inventory_icons["pebble"]
                 self.screen.blit(icon, icon.get_rect(center=(rect.centerx, rect.centery + 2)))
                 count = self.world.pebbles
             elif index == 1:
-                icon = pygame.transform.scale(self.renderer.weapon_sprite, (32, 22))
+                icon = self._inventory_icons["weapon"]
                 icon.set_alpha(255 if self.world.ammo else 95)
                 self.screen.blit(icon, icon.get_rect(center=(rect.centerx, rect.centery + 2)))
                 count = f"{self.world.ammo}/{MAGAZINE_SIZE}"
+            elif index == 2:
+                icon = self._inventory_icons["lantern"]
+                icon.set_alpha(255 if self.world.lantern_charge else 90)
+                self.screen.blit(icon, icon.get_rect(center=(rect.centerx, rect.centery + 2)))
+                count = None
+            elif index == 3:
+                icon = self._inventory_icons["battery"]
+                icon.set_alpha(255 if self.world.battery_reserve else 90)
+                self.screen.blit(icon, icon.get_rect(center=(rect.centerx, rect.centery + 2)))
+                count = self.world.battery_reserve
             else:
                 count = None
 
@@ -377,8 +499,27 @@ class App:
                 self.screen.blit(label, label.get_rect(bottomright=(rect.right - 3,
                                                                      rect.bottom - 2)))
 
-        reserve = self.f_small.render(f"R RECARGA {self.world.ammo_reserve}",
-                          True, (180, 180, 185))
+        self.text(f"F LINTERNA {'ENCENDIDA' if self.world.lantern_on else 'APAGADA'}",
+                  self.f_small, (180, 180, 185), (panel.right + 10, panel.top))
+        meter = pygame.Rect(panel.right + 208, panel.top + 2, 58, 18)
+        pygame.draw.rect(self.screen, (9, 10, 12), meter)
+        pygame.draw.rect(self.screen, (105, 107, 112), meter, 1)
+        filled_blocks = math.ceil(
+            3 * max(0.0, min(1.0,
+                             self.world.lantern_charge / LANTERN_BATTERY_CAPACITY)))
+        for index in range(3):
+            block = pygame.Rect(meter.x + 4 + index * 16, meter.y + 4, 12, 10)
+            color = (155, 160, 155) if index < filled_blocks else (38, 39, 43)
+            pygame.draw.rect(self.screen, color, block)
+        pygame.draw.rect(self.screen, (105, 107, 112),
+                         (meter.right, meter.y + 5, 3, 8))
+        if self.selected_slot == 2:
+            reserve_text = f"CLIC IZQ RECARGA · {self.world.battery_reserve} PILAS"
+        elif self.selected_slot == 3:
+            reserve_text = "SELECCIONA LINTERNA (3) PARA RECARGAR"
+        else:
+            reserve_text = f"R RECARGA ARMA · {self.world.ammo_reserve}"
+        reserve = self.f_small.render(reserve_text, True, (180, 180, 185))
         self.screen.blit(reserve, (panel.right + 10, panel.centery - reserve.get_height() // 2))
 
     def draw_end(self):
@@ -423,11 +564,11 @@ class App:
 
     def draw_play(self):
         self._sync_window()
-        self.renderer.render(self.view, self.world, self.selected_slot)
+        self.renderer.render(self.view, self.world, self.selected_slot, self.look_pitch)
         game_area = self.screen.subsurface((0, 0, SCREEN_W, SCREEN_H))
-        pygame.transform.scale(self.view, (SCREEN_W, SCREEN_H), game_area)
+        pygame.transform.smoothscale(self.view, (SCREEN_W, SCREEN_H), game_area)
         if self.scene != END:
-            if self.show_map and self.world.diff.minimap != "off":
+            if self.show_map and (self.world.sandbox or self.world.diff.minimap != "off"):
                 self.draw_minimap()
             self.draw_hud()
         if self.scene == PAUSE:
@@ -443,14 +584,15 @@ class App:
 
     def draw_dev_checkbox(self):
         r = self.dev_box
-        hot = self.scene != PLAY and r.inflate(110, 8).collidepoint(pygame.mouse.get_pos())
+        hot = (self.scene != PLAY and r.inflate(110, 8).collidepoint(
+            self._logical_mouse_pos(pygame.mouse.get_pos())))
         pygame.draw.rect(self.screen, (10, 10, 14), r.inflate(6, 6), border_radius=3)
         pygame.draw.rect(self.screen, (255, 120, 120) if hot or self.dev else (140, 140, 150), r, 2,
                          border_radius=3)
         if self.dev:
             pygame.draw.line(self.screen, (255, 90, 90), (r.x + 4, r.centery), (r.x + 8, r.bottom - 5), 3)
             pygame.draw.line(self.screen, (255, 90, 90), (r.x + 8, r.bottom - 5), (r.right - 4, r.y + 4), 3)
-        label = "Modo dev" + (" (F1)" if self.scene == PLAY else "")
+        label = "Modo dev (F1)"
         self.text(label, self.f_small, (235, 235, 240) if self.dev else (160, 160, 170),
                   (r.right + 8, r.y + 1))
 
@@ -469,8 +611,14 @@ class App:
             else:
                 self.update_play(dt)
                 self.draw_play()
-            if self.scene != LOADING:
+            if self.scene == MENU:
                 self.draw_dev_checkbox()
+            if self._scaled_display:
+                self.display.blit(self.screen, (0, 0))
+            else:
+                pygame.transform.smoothscale(
+                    self.screen, self.display.get_size(), self.display)
             pygame.display.flip()
+        self.grab(False)
         self._generation_executor.shutdown(wait=True, cancel_futures=True)
         pygame.quit()

@@ -2,6 +2,7 @@
 import array
 import math
 import random
+from collections import OrderedDict
 from pathlib import Path
 
 import pygame
@@ -29,8 +30,13 @@ MONSTER_VOICES = (
     "te_estoy_escuchando",
     "ya_te_cansaste",
 )
-SOUND_BANK = (*HEY_VOICES, *MONSTER_VOICES, "grunido", "proxima_dos_move",
-              "sobbing", "scream")
+SOUND_BANK = tuple(dict.fromkeys(
+    (*HEY_VOICES, *MONSTER_VOICES, "grunido", "proxima_dos_move", "sobbing", "scream")))
+NOISE_VARIANTS = ("noise1", "noise2", "noise3")
+MONSTER_SOUND_NAMES = frozenset((
+    "step", "step2", "breath", "monster_breath", "groan", "scrape", "heart",
+    "proxima_dos_move", "sobbing", *HEY_VOICES, *MONSTER_VOICES,
+))
 
 
 class Audio:
@@ -41,8 +47,13 @@ class Audio:
         self._exclusive_sobbing = False
         self._pending_sobbing = None
         self._shot_channel = None
+        self._player_steps_channel = None
+        self.monster_volume = 1.0
         self._hey_voices = HEY_VOICES
         self._monster_voices = MONSTER_VOICES
+        self._voice_files = {}
+        self._voice_cache = OrderedDict()
+        self._voice_cache_limit = 4
         if not enabled:
             return
         try:
@@ -82,9 +93,6 @@ class Audio:
             creak.append((0.35 * saw + 2.2 * noise[i]) * env * 0.55)
         self.sounds["creak"] = self._make(creak)
 
-        # pasos pesados del monstruo (dos variantes que se alternan).
-        # Antes era un seno de ~60 Hz -> sub-grave que las bocinas/audífonos normales casi no
-        # reproducen. Ahora: golpe grave con armónicos (tanh) + "bofetada" de ruido medio + arrastre.
         for name, base, seed in (("step", 74.0, 21), ("step2", 66.0, 22)):
             r2 = random.Random(seed)
             n = int(RATE * 0.42)
@@ -95,8 +103,8 @@ class Audio:
                 t = i / RATE
                 phase += (base + 95.0 * math.exp(-t * 20)) / RATE
                 thump = math.sin(2 * math.pi * phase) * math.exp(-t * 11)
-                x = 1.3 * thump + 3.0 * slap[i] * math.exp(-t * 42) \
-                    + 2.4 * scuff[i] * math.exp(-((t - 0.11) / 0.05) ** 2) * 0.6
+                x = (1.3 * thump + 3.0 * slap[i] * math.exp(-t * 42)
+                     + 2.4 * scuff[i] * math.exp(-((t - 0.11) / 0.05) ** 2) * 0.6)
                 buf.append(math.tanh(1.8 * x) * 0.95)
             self.sounds[name] = self._make(buf)
 
@@ -124,16 +132,6 @@ class Audio:
             airflow = breath_noise[i] * 0.78 + math.sin(2 * math.pi * breath_phase) * 0.22
             breath.append(airflow * envelope * 0.82)
         self.sounds["breath"] = self._make(breath)
-
-        player_noise = _lowpass([rng.uniform(-1, 1) for _ in range(RATE)], 0.32)
-        player_breath = []
-        for i, sample in enumerate(player_noise):
-            t = i / RATE
-            envelope = math.sin(math.pi * t) ** 0.85
-            modulation = 0.7 + 0.3 * math.sin(2 * math.pi * 1.5 * t) ** 2
-            air = sample * 0.78 + math.sin(2 * math.pi * 92 * t) * 0.22
-            player_breath.append(air * envelope * modulation * 0.82)
-        self.sounds["player_breath"] = self._make(player_breath)
 
         self.sounds["monster_breath"] = self.sounds["breath"]
 
@@ -174,6 +172,18 @@ class Audio:
 
         assets = Path(__file__).with_name("assets")
         self.sounds["gunshot"] = pygame.mixer.Sound(str(assets / "shoot_bitcrushed.wav"))
+        sound_bank = assets / "SOUNDS"
+        for name, filename in (
+                ("steps", "STEPS.mp3"),
+                ("running_steps", "RUNNINGSTEPS.mp3"),
+                ("turn_lantern", "TURNLANTERN.mp3"),
+                ("reload", "RELOAD.mp3"),
+                ("battery_insert", "BATTERYINSERT.mp3"),
+                ("loot", "LOOT.mp3"),
+                ("open_door", "OPENDOOR.mp3"),
+                ("close_door", "CLOSEDOOR.mp3"),
+                *((name, f"{name.upper()}.mp3") for name in NOISE_VARIANTS)):
+            self.sounds[name] = pygame.mixer.Sound(str(sound_bank / filename))
 
         # zumbido ambiente en bucle (ciclos enteros => sin cortes)
         secs = 4
@@ -182,9 +192,33 @@ class Audio:
             [(math.sin(2 * math.pi * 55 * i / RATE) * 0.5 + math.sin(2 * math.pi * 58 * i / RATE) * 0.4
               + math.sin(2 * math.pi * 110 * i / RATE) * 0.15) * 0.22 for i in range(n)])
 
-        sound_bank = assets / "SOUNDS"
-        for name in SOUND_BANK:
-            self.sounds[name] = pygame.mixer.Sound(str(sound_bank / f"{name.upper()}.wav"))
+        self._voice_files = {
+            name: sound_bank / f"{name.upper()}.wav" for name in SOUND_BANK
+        }
+
+    def _trim_voice_cache(self):
+        while len(self._voice_cache) > self._voice_cache_limit:
+            oldest_unused = next(
+                (name for name, sound in self._voice_cache.items()
+                 if sound.get_num_channels() == 0),
+                None)
+            if oldest_unused is None:
+                return
+            del self._voice_cache[oldest_unused]
+
+    def _get_sound(self, name):
+        sound = self.sounds.get(name)
+        if sound is not None:
+            return sound
+        if name not in self._voice_files:
+            return self.sounds[name]
+        sound = self._voice_cache.get(name)
+        if sound is None:
+            sound = pygame.mixer.Sound(str(self._voice_files[name]))
+            self._voice_cache[name] = sound
+        self._voice_cache.move_to_end(name)
+        self._trim_voice_cache()
+        return sound
 
     # ---------------------------------------------------------- reproducción
     @staticmethod
@@ -199,11 +233,14 @@ class Audio:
     def _play(self, name, vol=1.0, pan=0.0, loops=0, front=1.0):
         if not self.ok or (self._exclusive_sobbing and name != "sobbing"):
             return
-        spatial_names = ("step", "step2", "breath", "monster_breath",
-                         "player_breath", "scrape", "pebble", "gunshot",
+        if name in MONSTER_SOUND_NAMES:
+            vol *= self.monster_volume
+        spatial_names = ("step", "step2", "steps", "running_steps",
+                         "breath", "monster_breath",
+                         "scrape", "pebble", "gunshot",
                          *self._hey_voices, *self._monster_voices,
                          "proxima_dos_move", "sobbing")
-        ch = self.sounds[name].play(loops=loops)
+        ch = self._get_sound(name).play(loops=loops)
         if ch:
             if name in spatial_names:
                 left, right = self._pan_gains(pan, front)
@@ -212,6 +249,9 @@ class Audio:
             ch.set_volume(max(0.0, min(1.0, vol * left)),
                           max(0.0, min(1.0, vol * right)))
         return ch
+
+    def set_monster_volume(self, volume):
+        self.monster_volume = max(0.0, min(1.0, float(volume)))
 
     def _start_pending_sobbing(self):
         if self._pending_sobbing is None:
@@ -229,9 +269,11 @@ class Audio:
     def stop(self):
         if self.ok:
             pygame.mixer.stop()
+        self._voice_cache.clear()
         self._exclusive_sobbing = False
         self._pending_sobbing = None
         self._shot_channel = None
+        self._player_steps_channel = None
 
     def handle(self, ev):
         """ev = (tipo, a, b) generado por World.events."""
@@ -242,7 +284,13 @@ class Audio:
                 self._exclusive_sobbing = False
                 self._pending_sobbing = None
                 self._shot_channel = None
+                self._player_steps_channel = None
                 self.ambient()
+            return
+        if ev[0] == "player_steps_stop":
+            if self._player_steps_channel is not None:
+                self._player_steps_channel.stop()
+                self._player_steps_channel = None
             return
         if self._exclusive_sobbing:
             if self._pending_sobbing is not None and ev[0] == "gunshot":
@@ -251,6 +299,12 @@ class Audio:
                 self._start_pending_sobbing()
                 return
             self._start_pending_sobbing()
+            return
+        if ev[0] == "player_steps_start":
+            if self._player_steps_channel is not None:
+                self._player_steps_channel.stop()
+            self._player_steps_channel = self._play(
+                ev[1], 0.5, 0.0, loops=-1, front=1.0)
             return
         if ev[0] == "monster_voice":
             _, volume, pan, front = ev
@@ -266,6 +320,7 @@ class Audio:
                 pygame.mixer.stop()
                 self._exclusive_sobbing = True
                 self._pending_sobbing = (pan, front)
+                self._player_steps_channel = None
             return
         kind, a, b, *direction = ev
         front = direction[0] if direction else 1.0
@@ -273,8 +328,22 @@ class Audio:
             self._play("creak", a)
         elif kind == "step":
             self._step_flip = not self._step_flip
-            self._play("step2" if self._step_flip else "step", 0.19 + 0.68 * a, b,
-                       front=front)
+            self._play("step2" if self._step_flip else "step",
+                       0.19 + 0.68 * a, b, front=front)
+        elif kind == "noise_floor":
+            self._play(random.choice(NOISE_VARIANTS), a)
+        elif kind == "turn_lantern":
+            self._play("turn_lantern", a)
+        elif kind == "reload":
+            self._play("reload", a)
+        elif kind == "battery_insert":
+            self._play("battery_insert", a)
+        elif kind == "loot":
+            self._play("loot", a)
+        elif kind == "open_door":
+            self._play("open_door", a)
+        elif kind == "close_door":
+            self._play("close_door", a)
         elif kind == "heart":
             self._play("heart", 0.3 + 0.7 * a)
         elif kind == "pebble":
@@ -285,14 +354,10 @@ class Audio:
             self._play("gunshot", a, b, front=front)
         elif kind == "jumpscare":
             self._play("scream", a)
-        elif kind in ("breath", "monster_breath", "player_breath",
-                      "groan", "scrape"):
+        elif kind in ("breath", "monster_breath", "groan", "scrape"):
             if kind == "monster_breath":
                 volume = 0.30 + 0.62 * a
-            elif kind == "player_breath":
-                volume = 0.38 + 0.55 * a
             else:
-                base = {"breath": 0.20, "player_breath": 0.18, "groan": 0.24,
-                        "scrape": 0.17}[kind]
+                base = {"breath": 0.20, "groan": 0.24, "scrape": 0.17}[kind]
                 volume = base + 0.56 * a
             self._play(kind, volume, b, front=front)

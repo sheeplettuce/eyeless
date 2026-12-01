@@ -1,13 +1,13 @@
 # SIN OJOS
 
-Horror en primera persona dentro de un laberinto. Hay un monstruo que **no puede verte, solo oírte**.
-Llega a la luz verde del final sin que te encuentre. No hay sustos: si te alcanza, simplemente pierdes.
+Horror en primera persona: sobrevive al laberinto o practica en el sandbox. En campaña hay un
+monstruo que **no puede verte, solo oírte**; encuentra la salida sin que te encuentre.
 
 ## Instalar y jugar
 
 ```bash
-pip install -r requirements.txt     # solo pygame
-python main.py                      # menú de dificultad
+pip install -r requirements.txt     # pygame y numpy
+python main.py                      # menú de dificultad y sandbox
 python main.py --dificultad medio   # facil | medio | dificil
 python main.py --semilla 42         # mismo laberinto siempre
 python main.py --dev                # arranca con el modo dev activado (también --debug)
@@ -15,21 +15,26 @@ python main.py --silencio           # sin audio
 ```
 
 El menú usa Engravers MT si está instalada o disponible como `game/assets/EngraversMT.ttf`;
-si no, usa Bookman Old Style. Los textos del juego usan Times New Roman.
+si no, usa Bookman Old Style. Elige una dificultad con 1–3 o abre el sandbox con 4; también puedes
+recorrer las opciones con las flechas y confirmar con Enter. Los textos del juego usan Times New Roman.
 
 | Tecla | Acción |
 |---|---|
 | W A S D | moverse |
-| Ratón o ← → | girar |
+| Ratón (capturado durante la partida) | girar y mirar arriba/abajo |
+| ← → | girar |
 | Shift | correr (más rápido que el monstruo; consume resistencia que se regenera al soltarlo) |
 | Espacio | lanzar una piedra (distracción, hace ruido donde cae) |
 | 1–5 | seleccionar un espacio del inventario |
-| Clic izquierdo | usar el espacio seleccionado: piedra en 1, arma en 2 |
-| F | disparar |
-| R | recargar hasta seis balas; empiezas con tres cargadas y tres de reserva |
-| Clic derecho | gritar «¡Hey!» (el monstruo lo oye a más distancia que un paso) |
+| Clic izquierdo | piedra en 1, disparar en 2, recargar linterna en 3 |
+| F | encender/apagar la linterna |
+| R | recargar exclusivamente el arma |
+| F1 | alternar modo dev |
+| Rueda del ratón | cambiar el objeto seleccionado |
+| F11 | alternar pantalla completa |
+| Clic derecho | gritar en campaña; activar/detener la persecución en sandbox |
 | Tab | minimapa (si el modo lo permite) |
-| F1 | **modo dev** (o la casilla "Modo dev", abajo a la derecha en menú/pausa/final): specs, mapa y árbol de búsqueda del monstruo |
+| F1 | alternar modo dev en cualquier momento; la casilla solo aparece en el menú |
 | Esc | pausa |
 
 Shift mantiene la carrera mientras haya resistencia; al agotarse, el jugador vuelve a caminar y la
@@ -39,6 +44,12 @@ y desaparecen al recogerlas. Cada caja añade seis
 balas a la reserva. Si un disparo alcanza al monstruo,
 lo incapacita sin matarlo durante 60 s en Fácil, 40 s en Medio o 25 s en Difícil. Los puntos azules
 son escasos (2/3/4 según dificultad) y aparecen nuevos cada 120 segundos.
+La linterna empieza cargada y con dos pilas de reserva, consume batería mientras está encendida
+y se apaga al agotarse.
+El espacio 3 del inventario equipa la linterna en la mano derecha (por defecto va en la izquierda).
+Encuentra las seis pilas repartidas por el mapa y, con la linterna seleccionada, pulsa el clic
+izquierdo para recargarla. R recarga exclusivamente el arma. F1 alterna el modo dev; su casilla solo
+aparece en el menú.
 El HUD indica la distancia por pasillos y hacia qué lado girar para llegar a la salida.
 Al perder aparece brevemente una silueta original en primer plano con distorsión visual y un
 efecto de estática digital; no se usa el rugido del monstruo durante el susto.
@@ -49,17 +60,20 @@ pantalla) y el monstruo puede oírlo a mayor distancia; cada ruido interrumpe su
 Durante cinco segundos conoce la ubicación exacta del jugador y lo rastrea si sigue moviéndose.
 
 **Audio:** los pasos del monstruo se oyen cada 0.9 tiles que recorre, con volumen según la distancia
-por pasillos (alcance 22 pasos) y espacialización estéreo aproximada. La respiración del jugador suena
-al correr y continúa un poco al parar; la respiración del monstruo aumenta al acercarse. También
-el monstruo reproduce periódicamente frases aleatorias del banco, incluido `GRUNIDO`, tanto en patrulla
-como al perseguir. Las tres variantes de «¡Hey!» también usan ese banco; pygame reproduce las versiones
+por pasillos (alcance 22 pasos) y espacialización estéreo aproximada. Los pasos del jugador usan
+`STEPS.mp3` y `RUNNINGSTEPS.mp3`; la respiración del monstruo aumenta al acercarse. También el monstruo
+reproduce periódicamente frases aleatorias del banco, incluido `GRUNIDO`, tanto en patrulla como al
+perseguir. Cada objeto recogido reproduce `LOOT.mp3`. Las tres variantes de «¡Hey!» también usan ese banco; pygame reproduce las versiones
 WAV que acompañan a los originales M4A. La vista lleva un marco de cámara, líneas de barrido y un
 indicador REC dibujados por Pygame, sin conexión ni dependencias de shaders. «Próxima dos move» solo suena cuando el monstruo está a diez
 pasos de pasillo o menos; al acertarle un disparo, «Sobbing» suena en bucle y en exclusiva hasta que el
 monstruo se recupera. «Scream» únicamente suena al perder en el jumpscare. No se necesita instalar un
 TTS ni tener internet para jugar.
 
-El monstruo conserva su silueta humanoide oscura original, con movimiento procedural sutil. Las piedras
+El monstruo usa el personaje 2D riggeado de `game/monster_rig/`, animado por cinemática directa y marcha
+procedural dentro del billboard del raycaster. El menú incluye un sandbox con arena abierta, iluminación
+sin linterna, todo el loot, armas y un monstruo inofensivo; el clic derecho activa o detiene su persecución.
+Las piedras
 se ven en vuelo, siguen una trayectoria arqueada, hacen ruido al impactar y permanecen brevemente
 visibles en ese punto.
 
@@ -161,4 +175,4 @@ tests/test_smoke.py     pruebas:  python -m unittest discover tests
 * Que el monstruo aprenda tus rutas favoritas (mapa de hábitos) y las patrulle más.
 * Q-learning o un agente entrenado para decidir adónde buscar.
 * Más tipos de ruido (puertas, objetos que caen) con radios distintos.
-* Texturas e imágenes reales en lugar de las procedurales.
+* Añadir nuevos biomas y transiciones entre zonas.

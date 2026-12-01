@@ -4,15 +4,17 @@ import random
 from dataclasses import dataclass
 
 from .config import (WALK_SPEED, SPRINT_FACTOR, SPRINT_DRAIN, SPRINT_REGEN, SPRINT_MAX,
-                     SPRINT_NOISE_FACTOR, PLAYER_RADIUS, CATCH_RADIUS, PEBBLE_RANGE,
+                     PLAYER_RADIUS, CATCH_RADIUS, PEBBLE_RANGE,
                      STEP_STRIDE, STEP_HEAR_RANGE, FOG_RANGE, FOG_RISE,
                      BLUE_POINT_INTERVAL, SHOUT_RANGE_FACTOR, SPRINT_MONSTER_MARGIN,
                      PEBBLE_PICKUP_COUNT, WEAPON_PICKUP_COUNT, WEAPON_RANGE,
                      WEAPON_HIT_RADIUS, WEAPON_STUN_DURATION, MAGAZINE_SIZE,
                      STARTING_MAGAZINE_AMMO, STARTING_RESERVE_AMMO, AMMO_PICKUP_AMOUNT,
-                     PROXIMA_DOS_MOVE_RANGE)
-from .maze import generate
-from .monster import Monster
+                     PROXIMA_DOS_MOVE_RANGE, BATTERY_PICKUP_COUNT,
+                     STARTING_BATTERY_RESERVE, LANTERN_BATTERY_CAPACITY,
+                     LANTERN_DRAIN_PER_SECOND)
+from .maze import generate, sandbox_arena
+from .monster import Monster, PATROL
 from .noisemap import build_floor_darkness, build_noise_tiles
 
 PLAYING, WON, LOST = "playing", "won", "lost"
@@ -28,26 +30,35 @@ class NoiseEvent:
 
 
 class World:
-    def __init__(self, diff, seed=None):
+    def __init__(self, diff, seed=None, sandbox=False):
         self.diff = diff
+        self.sandbox = sandbox
         self.seed = random.randrange(1_000_000) if seed is None else seed
         rng = random.Random(self.seed)
-        self.maze = generate(diff.cells, diff.braid, rng)
-        self.start = (1, 1)
+        self.maze = sandbox_arena() if sandbox else generate(diff.cells, diff.braid, rng)
+        self.start = (2, self.maze.h // 2) if sandbox else (1, 1)
         dist = self.maze.bfs_dist(self.start)
         far = max(dist.values())
-        self.exit = rng.choice([t for t, d in dist.items() if d == far])
+        self.exit = ((self.maze.w - 2, self.maze.h - 2) if sandbox
+                     else rng.choice([t for t, d in dist.items() if d == far]))
         self.exit_distances = self.maze.bfs_dist(self.exit)
         exclude = {self.start, self.exit} | set(self.maze.adj[self.start])
-        self.noisy = build_noise_tiles(self.maze, diff.noise_density, self.seed, exclude)
-        self.floor_darkness = build_floor_darkness(self.maze, self.seed)
+        self.noisy = ({} if sandbox else
+                      build_noise_tiles(self.maze, diff.noise_density, self.seed, exclude))
+        self.floor_darkness = ({tile: 0.0 for tile in self.maze.floor} if sandbox
+                               else build_floor_darkness(self.maze, self.seed))
 
-        mstart = rng.choice([t for t, d in dist.items() if far * 0.45 <= d <= far * 0.75])
+        mstart = ((min(self.start[0] + 7, self.maze.w - 2), self.start[1])
+                  if sandbox else
+                  rng.choice([t for t, d in dist.items() if far * 0.45 <= d <= far * 0.75]))
         self.monster = Monster(self.maze, diff, mstart, random.Random(self.seed + 17))
-        self.monster.deaf_until = diff.grace
+        self.monster.deaf_until = math.inf if sandbox else diff.grace
+        if sandbox:
+            self.monster.idle = math.inf
 
         self.px, self.py = self.start[0] + 0.5, self.start[1] + 0.5
-        self.angle = 0.0 if (2, 1) in self.maze.adj[self.start] else math.pi / 2
+        self.angle = (0.0 if sandbox or (2, 1) in self.maze.adj[self.start]
+                      else math.pi / 2)
         self.moving = False
         self.sprinting = False
         self.stamina = SPRINT_MAX
@@ -61,29 +72,33 @@ class World:
         self.noise_flash = 0.0
         self.noises_made = 0
         self.player_tile = self.start
-        self.explored = set()
+        self.explored = set(self.maze.floor) if sandbox else set()
         self.revealed_noisy = set()
         self.mon_dist = None
         self._mon_timer = 0.0
         self._hb_timer = 0.0
         self.fog = 0.0              # 0..1: niebla que se cierra cuando el monstruo está cerca
         self._step_acc = 0.0
+        self._player_steps_sound = None
         self._last_mon_pos = self.monster.pos
         self._fx_rng = random.Random(self.seed + 91)
         self._fx_timer = 0.0
-        self._player_breath_timer = 0.0
-        self._breath_pressure = 0.0
         self._voice_rng = random.Random(self.seed + 251)
         self._voice_timer = self._voice_rng.uniform(5.0, 10.0)
         self._monster_incapacitation_active = False
+        self._sandbox_hunt = False
         self.pebble_projectiles = []
         self._points_rng = random.Random(self.seed + 193)
         self._points_timer = BLUE_POINT_INTERVAL
         self.blue_points = set()
-        self._spawn_blue_points(self._blue_point_batch_size())
+        if not sandbox:
+            self._spawn_blue_points(self._blue_point_batch_size())
         self._spawn_pickups(rng)
         self.ammo = STARTING_MAGAZINE_AMMO
         self.ammo_reserve = STARTING_RESERVE_AMMO
+        self.lantern_charge = LANTERN_BATTERY_CAPACITY
+        self.lantern_on = False
+        self.battery_reserve = STARTING_BATTERY_RESERVE
         self.hand_action = None
         self.hand_action_started = 0.0
         self.hand_action_until = 0.0
@@ -137,6 +152,7 @@ class World:
             if self.monster.goal is not None:
                 self.monster._plan(self.monster.goal)
         self.exit_distances = self.maze.bfs_dist(self.exit)
+        self.events.append(("open_door" if opening else "close_door", 1.0, 0.0))
         self.emit_noise(self.player_tile, max(3, self.diff.hear_radius // 2), "puerta")
         return True
 
@@ -151,7 +167,10 @@ class World:
         else:
             self.stamina = min(SPRINT_MAX, self.stamina + SPRINT_REGEN * dt)
         if not can_move:
+            if self.stop_player_steps():
+                self.events.append(("player_steps_stop",))
             return
+        start_x, start_y = self.px, self.py
         sprint_speed = max(WALK_SPEED * SPRINT_FACTOR,
                            self.diff.monster_speed * SPRINT_MONSTER_MARGIN)
         distance = WALK_SPEED * (dt - sprint_time) + sprint_speed * sprint_time
@@ -168,6 +187,19 @@ class World:
                 moved = True
             if not moved:
                 break
+        moved = math.hypot(self.px - start_x, self.py - start_y) > 1e-6
+        sound = ("running_steps" if self.sprinting else "steps") if moved else None
+        if sound != self._player_steps_sound:
+            if sound is None:
+                self.events.append(("player_steps_stop",))
+            else:
+                self.events.append(("player_steps_start", sound))
+            self._player_steps_sound = sound
+
+    def stop_player_steps(self):
+        was_playing = self._player_steps_sound is not None
+        self._player_steps_sound = None
+        return was_playing
 
     def throw_pebble(self):
         if self.state != PLAYING or self.pebbles <= 0:
@@ -200,7 +232,7 @@ class World:
         self.ammo -= 1
         self.hand_action = "gunshot"
         self.hand_action_started = self.time
-        self.hand_action_until = self.time + 1.25
+        self.hand_action_until = self.time + 0.7
         self.muzzle_flash_until = self.time + 0.18
         dx, dy = math.cos(self.angle), math.sin(self.angle)
         mx, my = self.monster.pos
@@ -231,14 +263,64 @@ class World:
         loaded = min(MAGAZINE_SIZE - self.ammo, self.ammo_reserve)
         self.ammo += loaded
         self.ammo_reserve -= loaded
+        self.events.append(("reload", 1.0, 0.0))
+        return True
+
+    def toggle_lantern(self):
+        if self.state != PLAYING:
+            return False
+        if self.lantern_on:
+            self.lantern_on = False
+        elif self.lantern_charge > 0:
+            self.lantern_on = True
+        else:
+            return False
+        self.events.append(("turn_lantern", 1.0, 0.0))
+        return True
+
+    def recharge_lantern(self):
+        if (self.state != PLAYING or self.battery_reserve <= 0
+                or self.lantern_charge >= LANTERN_BATTERY_CAPACITY):
+            return False
+        self.battery_reserve -= 1
+        self.lantern_charge = LANTERN_BATTERY_CAPACITY
+        self.hand_action = "lantern_reload"
+        self.hand_action_started = self.time
+        self.hand_action_until = self.time + 1.0
+        self.events.append(("battery_insert", 1.0, 0.0))
         return True
 
     # ------------------------------------------------------------ ruido
     def emit_noise(self, tile, radius, kind):
         exact_target = self.player_tile if kind != "piedra" else None
-        heard = self.monster.hear(tile, radius, self.time, exact_target=exact_target)
+        heard = (self.monster.hear(tile, radius, self.time, exact_target=exact_target)
+                 if not self.sandbox or self._sandbox_hunt else False)
         self.noise_log.append(NoiseEvent(tile, radius, kind, self.time, heard))
         del self.noise_log[:-10]
+
+    def toggle_sandbox_hunt(self):
+        if not self.sandbox or self.state != PLAYING:
+            return False
+        self._sandbox_hunt = not self._sandbox_hunt
+        if self._sandbox_hunt:
+            self.monster.deaf_until = 0.0
+            self.monster.hear(
+                self.player_tile, len(self.maze.floor), self.time,
+                exact_target=self.player_tile)
+            self.monster.focus_until = math.inf
+        else:
+            tile = self.monster.here
+            self.monster.cur = self.monster.nxt = tile
+            self.monster.t = 0.0
+            self.monster.path.clear()
+            self.monster.goal = None
+            self.monster.focus_target = None
+            self.monster.focus_until = 0.0
+            self.monster.track_player = False
+            self.monster.deaf_until = math.inf
+            self.monster.state = PATROL
+            self.monster.idle = math.inf
+        return True
 
     def shout(self):
         if self.state != PLAYING:
@@ -273,11 +355,10 @@ class World:
         if inten is None:
             return
         self.revealed_noisy.add(tile)
-        radius = max(4, round(self.diff.hear_radius * inten *
-                              (SPRINT_NOISE_FACTOR if self.sprinting else 1.0)))
+        radius = max(4, round(self.diff.hear_radius * inten))
         self.noises_made += 1
         self.noise_flash = 1.0
-        self.events.append(("creak", 0.45 + 0.4 * inten, 0.0))
+        self.events.append(("noise_floor", 0.45 + 0.4 * inten, 0.0))
         self.emit_noise(tile, radius, "paso")
 
     def _bearing_pan(self, x, y):
@@ -308,12 +389,18 @@ class World:
             self.end_time += dt
             return
         self.time += dt
+        if self.lantern_on:
+            self.lantern_charge = max(
+                0.0, self.lantern_charge - LANTERN_DRAIN_PER_SECOND * dt)
+            if self.lantern_charge == 0:
+                self.lantern_on = False
         self.noise_flash = max(0.0, self.noise_flash - dt * 1.5)
         self._update_pebbles(dt)
-        self._points_timer -= dt
-        while self._points_timer <= 0:
-            self._spawn_blue_points(self._blue_point_batch_size())
-            self._points_timer += BLUE_POINT_INTERVAL
+        if not self.sandbox:
+            self._points_timer -= dt
+            while self._points_timer <= 0:
+                self._spawn_blue_points(self._blue_point_batch_size())
+                self._points_timer += BLUE_POINT_INTERVAL
 
         tile = (int(self.px), int(self.py))
         if tile != self.player_tile:
@@ -356,15 +443,6 @@ class World:
             self.mon_dist = self.maze.bfs_dist(self.player_tile,
                                                limit=STEP_HEAR_RANGE).get(self.monster.here)
         mx, my = self.monster.pos
-        self._player_breath_timer -= dt
-        if self.sprinting:
-            self._breath_pressure = min(1.0, self._breath_pressure + dt * 0.75)
-        else:
-            self._breath_pressure = max(0.0, self._breath_pressure - dt * 0.22)
-        if self._breath_pressure > 0.12 and self._player_breath_timer <= 0:
-            self.events.append(("player_breath", self._breath_pressure, 0.0, 1.0))
-            self._player_breath_timer = 0.85 - self._breath_pressure * 0.2
-
         self._fx_timer -= dt
         if self.mon_dist is not None and self.mon_dist <= 10:
             if self._fx_timer <= 0:
@@ -404,12 +482,12 @@ class World:
         self.fog += (target - self.fog) * min(1.0, dt * FOG_RISE)
 
         # --- fin de partida
-        if (self.time >= self.monster.incapacitated_until
+        if (not self.sandbox and self.time >= self.monster.incapacitated_until
                 and math.hypot(mx - self.px, my - self.py) < CATCH_RADIUS):
             self.state = LOST
             return
         ex, ey = self.exit[0] + 0.5, self.exit[1] + 0.5
-        if math.hypot(ex - self.px, ey - self.py) < 0.6:
+        if not self.sandbox and math.hypot(ex - self.px, ey - self.py) < 0.6:
             self.state = WON
 
     def _blue_point_batch_size(self):
@@ -422,6 +500,18 @@ class World:
         self.blue_points.update(candidates[:count])
 
     def _spawn_pickups(self, rng):
+        if self.sandbox:
+            candidates = [tile for tile in self.maze.floor
+                          if tile not in {self.start, self.exit, self.monster.here}]
+            rng.shuffle(candidates)
+            self.stone_pickups = set(candidates[:PEBBLE_PICKUP_COUNT])
+            offset = PEBBLE_PICKUP_COUNT
+            self.weapon_pickups = set(
+                candidates[offset:offset + WEAPON_PICKUP_COUNT])
+            offset += WEAPON_PICKUP_COUNT
+            self.battery_pickups = set(
+                candidates[offset:offset + BATTERY_PICKUP_COUNT])
+            return
         occupied = set(self.noisy) | self.blue_points | {self.start, self.exit, self.monster.here}
         room_candidates = []
         one_per_room = []
@@ -442,14 +532,28 @@ class World:
         ammo_candidates.extend(general)
         self.stone_pickups = set(stones)
         self.weapon_pickups = set(ammo_candidates[:WEAPON_PICKUP_COUNT])
+        unavailable = occupied | self.weapon_pickups
+        room_batteries = [tile for room in self.maze.rooms for tile in room
+                          if tile not in unavailable]
+        rng.shuffle(room_batteries)
+        remaining = [tile for tile in self.maze.floor
+                     if tile not in unavailable and tile not in room_batteries]
+        rng.shuffle(remaining)
+        self.battery_pickups = set(
+            (room_batteries + remaining)[:BATTERY_PICKUP_COUNT])
 
     def _collect_pickups(self):
-        for pickups, item in ((self.stone_pickups, "stone"), (self.weapon_pickups, "weapon")):
+        for pickups, item in ((self.stone_pickups, "stone"),
+                              (self.weapon_pickups, "weapon"),
+                              (self.battery_pickups, "battery")):
             for tile in pickups.copy():
                 if math.hypot(tile[0] + 0.5 - self.px, tile[1] + 0.5 - self.py) >= 0.5:
                     continue
                 pickups.remove(tile)
                 if item == "stone":
                     self.pebbles += 1
-                else:
+                elif item == "weapon":
                     self.ammo_reserve += AMMO_PICKUP_AMOUNT
+                else:
+                    self.battery_reserve += 1
+                self.events.append(("loot", 1.0, 0.0))

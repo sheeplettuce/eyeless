@@ -116,7 +116,8 @@ class DevView:
             pygame.draw.circle(screen, C_GOAL, cen(plan["goal"]), 4, 1)
 
         ex, ey = world.exit
-        pygame.draw.rect(screen, (80, 230, 120), (ox + ex * ts + 1, map_y + ey * ts + 1, ts - 2, ts - 2))
+        pygame.draw.rect(screen, (126, 78, 70),
+                         (ox + ex * ts + 1, map_y + ey * ts + 1, ts - 2, ts - 2))
         for point in world.blue_points:
             pygame.draw.circle(screen, (70, 160, 255), cen(point), 2)
         mx, my = mon.pos
@@ -187,7 +188,8 @@ class DevView:
                     self._cell.fill((255, 50, 50, int(35 + 150 * v)))
                     screen.blit(self._cell, r)
         ex, ey = world.exit
-        pygame.draw.rect(screen, (80, 230, 120), (ox + ex * ts + 2, oy + ey * ts + 2, ts - 4, ts - 4))
+        pygame.draw.rect(screen, (126, 78, 70),
+                         (ox + ex * ts + 2, oy + ey * ts + 2, ts - 4, ts - 4))
 
         # ---- proceso de búsqueda como árbol de nodos
         plan = mon.last_plan

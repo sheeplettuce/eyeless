@@ -13,6 +13,8 @@ class Maze:
         self.start = (1, 1)
         self.doors = {tile: False for tile in (doors or ())}
         self.room_tiles = set(room_tiles or ())
+        self.wall_biomes = {}
+        self.window_tiles = set()
         self.rooms = []
         unvisited = set(self.room_tiles)
         while unvisited:
@@ -60,6 +62,16 @@ class Maze:
                     dist[n] = d + 1
                     q.append(n)
         return dist
+
+
+def sandbox_arena(width=27, height=19):
+    """Open test arena with only perimeter walls."""
+    grid = [[int(x == 0 or y == 0 or x == width - 1 or y == height - 1)
+             for x in range(width)] for y in range(height)]
+    maze = Maze(grid)
+    maze.start = (2, height // 2)
+    maze._rebuild_graph()
+    return maze
 
 
 def generate(cells, braid, rng=None):
@@ -196,4 +208,32 @@ def generate(cells, braid, rng=None):
         doors.append(door)
         occupied.append(bounds)
 
-    return Maze(grid, doors, room_tiles)
+    maze = Maze(grid, doors, room_tiles)
+
+    biome_centers = [
+        (int(w * x_ratio), rng.randint(h // 4, 3 * h // 4))
+        for x_ratio in (0.18, 0.5, 0.82)
+    ]
+    maze.wall_biomes = {
+        (x, y): min(
+            range(len(biome_centers)),
+            key=lambda index: (x - biome_centers[index][0]) ** 2
+            + (y - biome_centers[index][1]) ** 2,
+        )
+        for y in range(h)
+        for x in range(w)
+        if grid[y][x]
+    }
+
+    edge_candidates = (
+        [((0, y), (1, y)) for y in range(1, h - 1)],
+        [((w - 1, y), (w - 2, y)) for y in range(1, h - 1)],
+        [((x, 0), (x, 1)) for x in range(1, w - 1)],
+        [((x, h - 1), (x, h - 2)) for x in range(1, w - 1)],
+    )
+    for side in edge_candidates:
+        visible_windows = [edge for edge, inside in side if not grid[inside[1]][inside[0]]]
+        if visible_windows:
+            maze.window_tiles.add(rng.choice(visible_windows))
+
+    return maze

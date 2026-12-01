@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 
 SCREEN_W, SCREEN_H = 960, 540      # ventana
-RENDER_W, RENDER_H = 480, 270      # resolución interna del raycaster
+RENDER_SCALE = 0.7
+RENDER_W, RENDER_H = int(480 * RENDER_SCALE), int(270 * RENDER_SCALE)
 FPS = 60
 FOV = 0.66                         # longitud del plano de cámara (~66 grados)
 LIGHT_DIST = 8.5                   # alcance de la linterna (en tiles)
@@ -12,7 +13,6 @@ SPRINT_FACTOR = 1.65               # velocidad al correr con Shift
 SPRINT_DRAIN = 34.0                # resistencia consumida por segundo
 SPRINT_REGEN = 22.0                # resistencia recuperada por segundo
 SPRINT_MAX = 100.0
-SPRINT_NOISE_FACTOR = 1.3          # correr amplifica los pasos
 SPRINT_MONSTER_MARGIN = 1.05       # al correr, supera por poco la velocidad máxima del monstruo
 PEBBLE_PICKUP_COUNT = 6
 WEAPON_PICKUP_COUNT = 2
@@ -20,6 +20,10 @@ MAGAZINE_SIZE = 6
 STARTING_MAGAZINE_AMMO = 3
 STARTING_RESERVE_AMMO = 3
 AMMO_PICKUP_AMOUNT = 6
+BATTERY_PICKUP_COUNT = 6
+STARTING_BATTERY_RESERVE = 2
+LANTERN_BATTERY_CAPACITY = 100.0
+LANTERN_DRAIN_PER_SECOND = 0.8
 WEAPON_RANGE = 18.0
 WEAPON_HIT_RADIUS = 0.42
 WEAPON_STUN_DURATION = {"facil": 60.0, "medio": 40.0, "dificil": 25.0}
