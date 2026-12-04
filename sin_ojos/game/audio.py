@@ -47,6 +47,7 @@ class Audio:
         self._exclusive_sobbing = False
         self._pending_sobbing = None
         self._shot_channel = None
+        self._gunshot_channel = None
         self._player_steps_channel = None
         self.monster_volume = 1.0
         self._hey_voices = HEY_VOICES
@@ -63,6 +64,8 @@ class Audio:
             if pygame.mixer.get_init() is None:
                 pygame.mixer.init(RATE, -16, 2, 512, allowedchanges=0)
             pygame.mixer.set_num_channels(16)
+            pygame.mixer.set_reserved(1)
+            self._gunshot_channel = pygame.mixer.Channel(0)
             self._build()
             self.ok = True
         except (pygame.error, NotImplementedError):
@@ -240,7 +243,12 @@ class Audio:
                          "scrape", "pebble", "gunshot",
                          *self._hey_voices, *self._monster_voices,
                          "proxima_dos_move", "sobbing")
-        ch = self._get_sound(name).play(loops=loops)
+        sound = self._get_sound(name)
+        if name == "gunshot":
+            ch = self._gunshot_channel
+            ch.play(sound, loops=loops)
+        else:
+            ch = sound.play(loops=loops)
         if ch:
             if name in spatial_names:
                 left, right = self._pan_gains(pan, front)

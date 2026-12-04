@@ -226,7 +226,7 @@ class GPURenderer:
         if math.isinf(light) or light > 0.0 or ambient > 0.0:
             image = self.software_renderer._monster_image(world)
             sprites.append((math.hypot(mx - world.px, my - world.py),
-                            image, mx, my, 1.35 if not world.sandbox else 1.65, 1.0))
+                            image, mx, my, 1.0, 1.0))
         if not world.sandbox:
             ex, ey = world.exit[0] + 0.5, world.exit[1] + 0.5
             sprites.append((math.hypot(ex - world.px, ey - world.py),

@@ -475,6 +475,17 @@ class Tests(unittest.TestCase):
             self.assertNotIn(name, audio.sounds)
             self.assertGreater(len(audio._get_sound(name).get_raw()), 0)
         self.assertLessEqual(len(audio._voice_cache), audio._voice_cache_limit)
+        actual_gunshot_channel = audio._gunshot_channel
+        gunshot_channel, gunshot_sound = Mock(), Mock()
+        audio._gunshot_channel = gunshot_channel
+        with patch.object(audio, "_get_sound", return_value=gunshot_sound):
+            self.assertIs(audio._play("gunshot", 0.8, 0.0), gunshot_channel)
+        gunshot_channel.play.assert_called_once_with(gunshot_sound, loops=0)
+        gunshot_channel.set_volume.assert_called_once()
+        audio._gunshot_channel = actual_gunshot_channel
+        audio.handle(("gunshot", 1.0, 0.0, 1.0))
+        self.assertTrue(audio._gunshot_channel.get_busy())
+
         original_breath = audio.sounds["breath"]
         channel = Mock()
         audio.sounds["breath"] = Mock()
